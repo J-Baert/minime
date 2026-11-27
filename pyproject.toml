@@ -9,6 +9,10 @@ dependencies = [
     # Local-only converters. The `all` extra is avoided on purpose: it pulls in the Azure,
     # speech-recognition and YouTube clients that call external services.
     "markitdown[pdf,docx,pptx,xlsx,xls,outlook]",
+    # lxml 6.2 drops namespace prefixes in BeautifulSoup's "xml" parser, which breaks
+    # markitdown's docx pre-processing for every .docx (see docs/spikes/phase-0.md).
+    # Guarded by tests/test_dependencies.py; lift the pin once that test passes on 6.2+.
+    "lxml<6.2",
     "pydantic>=2",
     "pyyaml",
     "watchdog",
