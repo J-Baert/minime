@@ -1,0 +1,92 @@
+[project]
+name = "minime"
+version = "0.0.1"
+description = "Personal knowledge layer: a local MCP server that serves skills and knowledge to AI agents."
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "mcp",
+    # Local-only converters. The `all` extra is avoided on purpose: it pulls in the Azure,
+    # speech-recognition and YouTube clients that call external services.
+    "markitdown[pdf,docx,pptx,xlsx,xls,outlook]",
+    "pydantic>=2",
+    "pyyaml",
+    "watchdog",
+]
+
+[project.scripts]
+minime = "minime.cli:main"
+
+[dependency-groups]
+dev = [
+    "mypy",
+    "pytest",
+    "ruff",
+    "types-pyyaml",
+]
+
+[build-system]
+requires = ["uv_build>=0.9,<0.14"]
+build-backend = "uv_build"
+
+# --- Tooling -------------------------------------------------------------------
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+select = [
+    "E", "W", "F",   # pycodestyle, pyflakes
+    "I",             # import sorting
+    "N",             # pep8 naming
+    "UP",            # modern syntax (| None, builtin generics)
+    "B",             # bugbear
+    "C4",            # comprehensions
+    "SIM",           # simplifications
+    "RUF",           # ruff-specific (incl. zip strict via B905)
+    "D",             # docstrings
+    "G",             # logging format: no f-strings in log calls
+    "T20",           # no print
+    "PT",            # pytest style
+    "C90",           # complexity
+    "PLR",           # pylint refactor checks
+]
+ignore = [
+    "PLR0913",       # many keyword-only args are fine
+    "PLR2004",       # magic values: handled by review, too noisy in tests
+    "D105", "D107",  # magic methods / __init__ documented on the class
+]
+
+[tool.ruff.lint.pydocstyle]
+convention = "google"
+
+[tool.ruff.lint.mccabe]
+max-complexity = 12
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**" = ["D", "PLR"]
+"src/minime/cli.py" = ["T20"]  # the CLI is the shell; it talks to the user on stdout/stderr
+
+[tool.ruff.format]
+quote-style = "double"
+
+[tool.mypy]
+python_version = "3.11"
+plugins = ["pydantic.mypy"]
+disallow_untyped_defs = true
+disallow_incomplete_defs = true
+no_implicit_optional = true
+warn_unused_ignores = true
+warn_redundant_casts = true
+warn_return_any = true
+strict_equality = true
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra --strict-markers"
+xfail_strict = true
+markers = [
+    "slow: real heavy engine (qmd, markitdown on real files); deselect with -m 'not slow'",
+]

@@ -1,0 +1,112 @@
+from __future__ import annotations
+
+import subprocess
+from pathlib import Path
+
+import pytest
+
+from minime.config import load_config
+from minime.errors import InitError
+from minime.init import initialize_root
+
+
+def _home(tmp_path: Path) -> Path:
+    home = tmp_path / "home"
+    home.mkdir(exist_ok=True)
+    return home
+
+
+def _snapshot(folder: Path, *, skip: Path) -> dict[str, float | None]:
+    """Map every path under ``folder`` (except below ``skip``) to its file mtime.
+
+    Directories map to None: a parent's mtime changes legitimately when ``skip`` is
+    created inside it, while added, removed or touched files must still show up.
+    """
+    return {
+        str(p): None if p.is_dir() else p.lstat().st_mtime
+        for p in folder.rglob("*")
+        if not p.is_relative_to(skip)
+    }
+
+
+def _git(repo: Path, *args: str) -> str:
+    return subprocess.run(
+        ["git", "-C", str(repo), *args], capture_output=True, text=True, check=True
+    ).stdout
+
+
+def test_initialize_root_creates_layout_config_and_store_repo(tmp_path: Path) -> None:
+    home = _home(tmp_path)
+
+    result = initialize_root(home / "minime", home=home)
+
+    layout = result.layout
+    assert all(d.is_dir() for d in layout.directories)
+    assert load_config(layout.config_file).external_services.enabled == ()
+    assert _git(layout.store, "log", "--format=%s").strip() == "minime: initialize store"
+    assert result.was_initialized is False
+
+
+def test_initialize_root_twice_keeps_existing_config_and_history(tmp_path: Path) -> None:
+    home = _home(tmp_path)
+    first = initialize_root(home / "minime", home=home)
+    edited = first.layout.config_file.read_text(encoding="utf-8") + "# my edit\n"
+    first.layout.config_file.write_text(edited, encoding="utf-8")
+
+    second = initialize_root(home / "minime", home=home)
+
+    assert second.created == ()
+    assert second.was_initialized is True
+    assert second.layout.config_file.read_text(encoding="utf-8") == edited
+    assert _git(second.layout.store, "rev-list", "--count", "HEAD").strip() == "1"
+
+
+def test_initialize_root_with_missing_subfolder_recreates_only_that(tmp_path: Path) -> None:
+    home = _home(tmp_path)
+    layout = initialize_root(home / "minime", home=home).layout
+    layout.state.rmdir()
+
+    result = initialize_root(home / "minime", home=home)
+
+    assert result.created == (layout.state,)
+
+
+def test_initialize_root_writes_nothing_outside_root(tmp_path: Path) -> None:
+    home = _home(tmp_path)
+    sources = home / "Documents"
+    sources.mkdir()
+    (sources / "report.docx").write_bytes(b"original")
+    root = home / "minime"
+    before = _snapshot(tmp_path, skip=root)
+
+    initialize_root(root, home=home)
+
+    assert _snapshot(tmp_path, skip=root) == before
+
+
+def test_initialize_root_with_foreign_non_empty_folder_raises(tmp_path: Path) -> None:
+    home = _home(tmp_path)
+    folder = home / "Projects"
+    folder.mkdir()
+    (folder / "plan.docx").write_bytes(b"original")
+
+    with pytest.raises(InitError, match=r"is not empty and has no config\.yaml"):
+        initialize_root(folder, home=home)
+
+    assert sorted(p.name for p in folder.iterdir()) == ["plan.docx"]
+
+
+@pytest.mark.parametrize("relative", [".", ".."], ids=["home", "above-home"])
+def test_initialize_root_at_home_or_above_raises(tmp_path: Path, relative: str) -> None:
+    home = _home(tmp_path)
+
+    with pytest.raises(InitError, match=r"dedicated folder below your home"):
+        initialize_root(home / relative, home=home)
+
+
+def test_initialize_root_on_a_file_raises(tmp_path: Path) -> None:
+    home = _home(tmp_path)
+    (home / "minime").write_text("not a folder", encoding="utf-8")
+
+    with pytest.raises(InitError, match=r"exists and is not a folder"):
+        initialize_root(home / "minime", home=home)
