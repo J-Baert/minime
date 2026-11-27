@@ -17,7 +17,8 @@ minime is a **personal knowledge layer**. It is a local MCP server that serves *
 
 - Python 3.11+, managed with `uv`
 - `mcp` (official Python SDK), `markitdown`, `watchdog`, `pyyaml`
-- `qmd` (npm `@tobilu/qmd`), called through its CLI with JSON output
+- `qmd` (npm `@tobilu/qmd`): a supervised HTTP daemon on `127.0.0.1` for search (`POST /query`), and the CLI for collections/update/embed/status. Index in `state/.qmd/`.
+- `lxml<6.2` is pinned (lxml 6.2 breaks markitdown on `.docx`); see `docs/spikes/phase-0.md`.
 - Tests: `pytest`. Lint/format: `ruff`.
 
 ## Working conventions

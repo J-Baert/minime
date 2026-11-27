@@ -2,7 +2,7 @@
 
 > Your personal knowledge layer: a local MCP server that serves **skills** and **knowledge** to AI agents. Agents can also maintain it.
 
-Status: draft, 27 Nov 2026. Background: `../2026-11-27_session-notes.md`.
+Status: draft, 27 Nov 2026; updated after the phase 0 spike (`docs/spikes/phase-0.md`). Background: `../2026-11-27_session-notes.md`.
 
 ---
 
@@ -21,16 +21,22 @@ Status: draft, 27 Nov 2026. Background: `../2026-11-27_session-notes.md`.
  ~/Documents/...      ──►    ├── mirror/        markitdown output (.md + front-matter)
  configured folders          ├── store/  (git)  ├── notes/    knowledge written by agents/user
                              │                  └── skills/   skill library (SKILL.md packages)
-                             ├── state/         manifest (hash/mtime per source), external-calls log
+                             ├── state/         manifest (hash/mtime per source), external-calls log,
+                             │                  .qmd/ (qmd index.yml + index.sqlite)
                              └── config.yaml
                                      │
-                             qmd (index + hybrid search, local GGUF models)
+                             qmd daemon (127.0.0.1, index + hybrid search; models in ~/.cache/qmd/models)
                                      │
                              minime MCP server  ◄──►  AI clients (Claude, Copilot, Cursor, …)
 ```
 
 - **qmd collections:** `mirror` (converted sources), `notes` (the knowledge store) and `skills` (so skills are searchable too).
-- **Mirror front-matter:** `source_path`, `source_hash`, `source_mtime`, `converted_at`, `converter`, `external_services: []`.
+- **qmd index location:** a project-local qmd index (`qmd init`) in `state/.qmd/`, so the index lives inside the data folder. qmd is always run with `cwd=state/`. The GGUF models stay in qmd's shared cache `~/.cache/qmd/models`, and the model URIs are pinned in `state/.qmd/index.yml`. *(Added after phase 0: the spike confirmed that project-local indexes work.)*
+- **Mirror document format** *(extended after phase 0, see spike report §2.2, §2.4, §3.2)*:
+  - **Front-matter, top level** (human-readable): `source_path`, `source_hash`, `source_mtime`, `converted_at`, `converter`, `external_services: []`.
+  - **Front-matter, `qmd.metadata` block** (filterable in search): scalars and non-empty flat arrays **only**, e.g. `source_ext`, `source_name`, `uses_external_services: false`. **No empty arrays, nulls or nested objects**: qmd silently drops such a document from filtered search. So `external_services` is copied in only when it is non-empty.
+  - **First heading written by minime**, e.g. the file name or a mail subject. qmd takes a document's title from its first heading, and markitdown's own first headings are generic ("Email Message", "Sheet1").
+  - **Empty conversions are mirrored too.** A scan, image or other file that converts to no text still gets a mirror document (heading + front-matter + `empty: true`), so it can be found by name, and `status` lists it.
 - The mirror is **not** in git, because it can always be rebuilt from the sources. `store/` **is** in git.
 - **Data folder:** `minime init` creates a root folder and minime manages everything inside it. The default is `~/minime`. It's visible on purpose, so the user can browse their notes and skills in Finder or an editor. The location can be changed during `init`.
   - **Warning:** `init` warns if the chosen folder is inside a cloud-synced location (iCloud Drive / "Desktop & Documents" sync, OneDrive, Dropbox). Otherwise the data would leave the machine after all.
@@ -41,8 +47,8 @@ Status: draft, 27 Nov 2026. Background: `../2026-11-27_session-notes.md`.
 |---|---|---|
 | Language | **Python 3.11+** (decided) | Jan knows it best. markitdown is Python, and the official MCP Python SDK is mature. |
 | MCP | `mcp` Python SDK | Standard. Supports stdio and Streamable HTTP. |
-| Conversion | `markitdown` (library) | The chosen stack. External plugins off by default. |
-| Search | `qmd` called through its CLI (`--json`) | Keeps qmd unchanged and easy to upgrade. Must check the JSON output in phase 0. |
+| Conversion | `markitdown` (library), called only via `convert_local` / `convert_stream` | The chosen stack. External plugins off by default. `lxml<6.2` is pinned because lxml 6.2 breaks every `.docx` (spike §3.3). |
+| Search | **qmd HTTP daemon** (`POST /query`) for search; **qmd CLI** for `collection add/remove`, `update`, `embed`, `status` | Keeps qmd unchanged and easy to upgrade. *Changed after phase 0:* every CLI query starts a new process that loads 3 models (2–6 s per search). The daemon keeps them loaded (~0.6 s). See spike §2.5. |
 | Git | `git` CLI via subprocess | Simple and transparent. The user can inspect it with normal git. |
 | File watching | `watchdog` | Cross-platform. |
 | Config | `config.yaml` | Readable and editable by hand. |
@@ -50,11 +56,15 @@ Status: draft, 27 Nov 2026. Background: `../2026-11-27_session-notes.md`.
 
 **Runtime model:** the file watcher needs a long-running process, so minime runs as **one background daemon** (`minime serve`). It serves MCP over HTTP on `127.0.0.1` only. A thin `minime mcp` stdio shim is provided for clients that only support stdio.
 
+`minime serve` also **starts and supervises one qmd daemon**: `qmd mcp --http --host 127.0.0.1 --port <port>`, with `cwd=state/`. It health-checks it via `GET /health` and restarts it if it dies. The `--host` flag is mandatory: without it qmd binds to "localhost", which on macOS meant `[::1]` only (spike §2.5). minime talks to it over plain JSON (`POST /query`), not over MCP.
+
+`search(query, mode)` maps onto qmd's typed sub-queries: `keyword` → `lex`, `semantic` → `vec`, `hybrid` → `lex` + `vec`.
+
 ## 4. MCP surface (v1)
 
 **Knowledge, read**
 - `search(query, mode=keyword|semantic|hybrid, collection?, limit?)`
-- `get(path_or_id)`, `multi_get(ids)`
+- `get(path_or_id)`, `multi_get(ids)`: minime **reads the mirror/store files itself** and resolves `qmd://collection/path` URIs to its own folders. *(Changed after phase 0: `qmd get` has no JSON output, and `multi-get` adds line-number prefixes by default.)*
 - `status()`: index state, sources, last sync, active external services
 
 **Sources** (an agent tells minime what to index, e.g. "index ~/Documents/Projects")
@@ -85,8 +95,16 @@ Status: draft, 27 Nov 2026. Background: `../2026-11-27_session-notes.md`.
 
 - **Path guard:** every write path is resolved (symlinks included) and must fall under `store/`. Anything else is a hard error.
 - Sources are only ever opened read-only, and no tool takes a source path as a write target.
-- Server binds to `127.0.0.1` only.
+- Server binds to `127.0.0.1` only. So does the qmd daemon it supervises (explicit `--host 127.0.0.1`).
 - Every external call is logged to `state/external-calls.log` (time, file, service).
+
+*Added after phase 0 (spike §2.7, §3.4):*
+- **markitdown entry points:** only `convert_local` / `convert_stream`. Never `convert()` with a string, because a string that looks like a URL is fetched over the network.
+- **markitdown construction:** `MarkItDown(enable_plugins=False)` explicitly. `llm_client` / `docintel_endpoint` are passed only when the matching `external_services` flag is on.
+- **Audio files** are only handed to markitdown when `external_services.audio_transcription` is on. markitdown transcribes audio through Google automatically whenever `speech_recognition` + `pydub` are importable; there is no flag. If those packages are importable while the flag is off, `status` warns.
+- **qmd models must be local:** `status` checks that the three model URIs in `state/.qmd/index.yml` are `hf:` (downloaded GGUF files). Any `http(s)://` embed endpoint or `typesafe:` reranker counts as an external service, so it is shown in `status` and logged.
+- **The model download is the one sanctioned outbound call:** `minime setup-models` fetches the GGUF models from Hugging Face once. It is explicit, logged in `state/external-calls.log`, and no file content is sent. After that, search runs fully offline (proven in the spike under a network-denying sandbox).
+- **No network test:** a test converts a sample set with sockets blocked and asserts zero connection attempts.
 
 ## 6. Phases
 
@@ -94,7 +112,7 @@ Status: draft, 27 Nov 2026. Background: `../2026-11-27_session-notes.md`.
 |---|---|---|---|
 | 0 | **Spikes & scaffold** | Repo structure, `pyproject`, CLI skeleton, config loader. Test qmd install and model download on macOS, its `--json` output, and markitdown on a set of sample files. | `minime --help` works; a spike report records what qmd and markitdown can and can't do |
 | 1 | **Ingestion** | Source config, markitdown conversion, mirror with front-matter, manifest (skip unchanged files), deletes, external services opt-in and logged. `minime ingest` + full rescan. | A mixed folder (pdf/docx/pptx/xlsx/msg) is correctly mirrored, and a second run only processes changes |
-| 2 | **Search over MCP** | qmd collections, `search`/`get`/`multi_get`/`status`, `add_source`/`remove_source`/`list_sources`, daemon + HTTP + stdio shim. | In Claude Desktop/Code you say "index folder X" and can then search it |
+| 2 | **Search over MCP** | `minime setup-models` (see below), qmd collections, supervised qmd daemon, `search`/`get`/`multi_get`/`status`, `add_source`/`remove_source`/`list_sources`, daemon + HTTP + stdio shim. | In Claude Desktop/Code you say "index folder X" and can then search it |
 | 3 | **Store + versioning** | git store, note CRUD, `change_id`, `history`, `revert`, path guard. | An agent adds, edits, deletes and reverts a note. Every attempt to write outside the store fails (tests cover this) |
 | 4 | **Skills module** | Skill library, read and manage tools, profiles per client. | One client sees a different skill set than another, and an agent can add a skill and revert it |
 | 5 | **Sync** | Watcher + rescan at startup and nightly. | Editing a Word file is searchable within seconds; changes made while the service was off are picked up at startup |
@@ -102,6 +120,8 @@ Status: draft, 27 Nov 2026. Background: `../2026-11-27_session-notes.md`.
 | 7 | **Hardening** | Test suite, README, Claude Desktop + Claude Code config examples, logging, error handling. | A colleague can install it with the README alone |
 
 Phases 1–3 make an **MVP that is usable right away**: searchable files plus notes that agents maintain.
+
+**`minime setup-models` (phase 2)** *(added after phase 0, spike §2.5)*: it runs `qmd pull` itself, with progress and a stall timeout. On corporate networks, HTTPS often goes through a TLS-inspecting proxy whose root CA Node does not trust. `qmd pull` then **hangs forever without an error**. On a stall or a certificate error, `setup-models` explains this. With the user's OK, it exports that inspection root from the macOS System keychain to `state/` and retries with `NODE_EXTRA_CA_CERTS`. That adds one CA; it never disables TLS verification. The download is logged as an external call.
 
 ## 7. Out of scope for v1
 
@@ -117,3 +137,5 @@ Phases 1–3 make an **MVP that is usable right away**: searchable files plus no
 3. ~~First sources~~ → nothing is preconfigured. An agent adds folders via `add_source` (decided).
 4. ~~Clients~~ → **Claude first**: Claude Desktop and Claude Code (decided). Others come later.
 5. ~~Dev workflow~~ → **Claude Code runs locally on the Mac** in `minime/` (decided). It needs a full shell, git, and local qmd/markitdown tests. Context for Claude Code is in `CLAUDE.md` at the repo root.
+6. **Embedding model: keep the default or go multilingual?** qmd's default `embeddinggemma-300M` is English-optimised, and much AE content is Dutch. In the spike, NL↔EN retrieval already worked on a small corpus. The alternative is `Qwen3-Embedding-0.6B` via `QMD_EMBED_MODEL`, which is multilingual, larger, and needs a full re-embed. *Proposal:* decide in phase 2 on real data, by comparing both on a handful of Dutch and English queries.
+7. **Mail content that markitdown drops: recover it, or accept the loss?** markitdown's `.msg` converter keeps From/To/Subject/plain body only. It loses CC, date, sender name, the HTML body (an HTML-only mail comes out empty) and attachments. Options: (a) accept it for v1; (b) in phase 1, read the missing fields with `olefile` ourselves, and mirror each attachment as its own document linked to the mail.
