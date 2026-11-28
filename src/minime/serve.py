@@ -1,8 +1,8 @@
 """``minime serve``: the background daemon behind every MCP client.
 
-It starts one supervised qmd search daemon, the job runner and the MCP HTTP app on
-127.0.0.1, then keeps them running until interrupted. Phase 5 adds the file watcher
-and the nightly rescan.
+It starts one supervised qmd search daemon, the job runner, the sync machinery
+(file watcher, startup and nightly rescans) and the MCP HTTP app on 127.0.0.1,
+then keeps them running until interrupted.
 """
 
 from __future__ import annotations
@@ -21,6 +21,7 @@ from minime.mcp_server import build_http_app
 from minime.paths import build_layout
 from minime.qmd import QmdCli, QmdDaemon
 from minime.service import Minime
+from minime.sync import SyncManager
 
 logger = logging.getLogger(__name__)
 
@@ -47,9 +48,17 @@ def run_serve(root: Path) -> None:
     supervisor = threading.Thread(
         target=_supervise, args=(daemon, stop), name="minime-qmd-supervisor", daemon=True
     )
+    sync = SyncManager(
+        layout,
+        settings=config.sync,
+        load_sources=service.source_folders,
+        on_source_changed=service.schedule_ingest,
+        on_store_changed=service.schedule_store_sync,
+        on_full_rescan=service.schedule_ingest,
+    )
     jobs.start()
     supervisor.start()
-    service.schedule_reindex()
+    sync.start()
     app = build_http_app(service, profiles=list(config.profiles))
     server = uvicorn.Server(
         uvicorn.Config(app, host="127.0.0.1", port=config.server.port, log_level="warning")
@@ -66,6 +75,7 @@ def run_serve(root: Path) -> None:
         server.run()
     finally:
         stop.set()
+        sync.stop()
         jobs.stop()
         daemon.stop()
 

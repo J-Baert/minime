@@ -637,6 +637,33 @@ class Minime:
         queued = self.jobs.submit(key, lambda: self.ingest_now(only, force=force))
         return {"job": key, "queued": queued}
 
+    def schedule_store_sync(self) -> dict[str, Any]:
+        """Queue committing hand edits in the store, followed by a reindex.
+
+        Returns:
+            The job key and whether it was queued.
+        """
+        queued = self.jobs.submit("store-sync", self.store_sync_now)
+        return {"job": "store-sync", "queued": queued}
+
+    def store_sync_now(self) -> str:
+        """Commit hand edits in the store (as a user change) and refresh the index.
+
+        Returns:
+            A one-line summary.
+        """
+        change = self.store.commit_user_edits()
+        committed = f"user edits committed as {change.change_id}" if change else "no hand edits"
+        return f"{committed}; {self.reindex_now()}"
+
+    def source_folders(self) -> dict[str, Path]:
+        """Return each configured source's resolved folder (for the watcher).
+
+        Returns:
+            Source name to folder.
+        """
+        return {s.name: s.path.expanduser().resolve() for s in self.load_config().sources}
+
     def schedule_reindex(self) -> dict[str, Any]:
         """Queue a refresh of the search index.
 

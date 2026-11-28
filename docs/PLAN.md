@@ -160,6 +160,14 @@ Phases 1–3 make an **MVP that is usable right away**: searchable files plus no
 - **Versioning:** create, update and delete are one commit each, like notes, so `revert` works on them.
 - **Tools:** `list_skills`, `get_skill`, `get_skill_file`, `create_skill`, `update_skill` (omitted fields stay; `files` adds or overwrites, `remove_files` deletes), `delete_skill`.
 
+**Phase 5 as built** *(28 Nov 2026)*:
+- **Watcher:** watchdog (FSEvents on macOS) on every existing source folder and on `store/`. Events are routed to a source or to the store and **debounced** (`sync.debounce_s`, default 2 s), so a burst of saves becomes one job. A changed source gets an incremental ingest of that source (whole-folder scan; unchanged files cost one `stat`), then a reindex. A changed store gets its hand edits committed as a `user` change, then a reindex.
+- **Ignored events:** anything inside minime's own data folder (a source may contain it, e.g. the home folder), hidden files and folders below a watched folder, Office lock files, and `store/.git`. So minime never reacts to its own writes.
+- **Startup:** `serve` queues a store sync and a full ingest, which picks up changes made while minime was off. **Nightly:** a full ingest at `sync.nightly_at` (local time, default `03:00`).
+- **Watch list follows the config:** every 10 s the watcher re-reads the sources, so `add_source`/`remove_source` and hand edits to `config.yaml` take effect without a restart. A source folder that is missing (unplugged drive) is simply not watched.
+- **Measured:** a new `.docx` saved into a watched source was found by keyword search **2.4 s** later (2 s debounce + convert + index + embed); a file added while `serve` was stopped was searchable 2.4 s after `serve` started.
+- Config: `sync: {watch: true, nightly_at: "03:00", debounce_s: 2.0}`.
+
 **`minime setup-models` (phase 2)** *(added after phase 0, spike §2.5)*: it runs `qmd pull` itself, with progress and a stall timeout. On corporate networks, HTTPS often goes through a TLS-inspecting proxy whose root CA Node does not trust. `qmd pull` then **hangs forever without an error**. On a stall or a certificate error, `setup-models` explains this. With the user's OK, it exports that inspection root from the macOS System keychain to `state/` and retries with `NODE_EXTRA_CA_CERTS`. That adds one CA; it never disables TLS verification. The download is logged as an external call.
 
 ## 7. Out of scope for v1
