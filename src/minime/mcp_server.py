@@ -39,6 +39,8 @@ only ever reads source folders; it never changes, moves or deletes the user's fi
 - Notes: add_note / edit_note / delete_note write knowledge notes. Always give a short \
 reason. Every write returns a change_id; history lists changes and revert(change_id) undoes \
 one (a revert can be reverted too).
+- Skills: list_skills shows the skills available to you; get_skill reads one before you \
+follow it. create_skill / update_skill / delete_skill maintain them (versioned like notes).
 - status shows what is indexed, running jobs, and which external services are switched on.
 """
 
@@ -56,9 +58,10 @@ def build_mcp_server(service: Minime, *, profile: str) -> MCPServer:
     server: MCPServer = MCPServer(
         name=SERVER_NAME, instructions=INSTRUCTIONS, version=version("minime")
     )
-    _register_knowledge_tools(server, service)
+    _register_knowledge_tools(server, service, profile=profile)
     _register_source_tools(server, service)
     _register_note_tools(server, service, profile=profile)
+    _register_skill_tools(server, service, profile=profile)
     return server
 
 
@@ -103,12 +106,13 @@ async def _health(_: Request) -> JSONResponse:
     return JSONResponse({"status": "ok", "server": SERVER_NAME})
 
 
-def _register_knowledge_tools(server: MCPServer, service: Minime) -> None:
+def _register_knowledge_tools(server: MCPServer, service: Minime, *, profile: str) -> None:
     """Register ``search``, ``get``, ``multi_get``, ``status``, ``ingest`` and ``reindex``.
 
     Args:
         server: The MCP server.
         service: The minime front door.
+        profile: Client profile (hides skills it may not see).
     """
 
     @_tool(server)
@@ -129,7 +133,9 @@ def _register_knowledge_tools(server: MCPServer, service: Minime) -> None:
         Returns:
             Results with uri, title, score and snippet; pass a uri to get.
         """
-        results = service.search(query, mode=mode, collection=collection, limit=limit)
+        results = service.search(
+            query, mode=mode, collection=collection, limit=limit, profile=profile
+        )
         return {
             "mode": results.mode,
             "note": results.note,
@@ -146,7 +152,7 @@ def _register_knowledge_tools(server: MCPServer, service: Minime) -> None:
         Returns:
             The document's uri, collection, path and markdown content.
         """
-        return asdict(service.get(uri))
+        return asdict(service.get(uri, profile=profile))
 
     @_tool(server)
     def multi_get(uris: list[str]) -> dict[str, Any]:
@@ -158,7 +164,7 @@ def _register_knowledge_tools(server: MCPServer, service: Minime) -> None:
         Returns:
             One entry per uri: the document, or an error message.
         """
-        return {"documents": service.multi_get(uris)}
+        return {"documents": service.multi_get(uris, profile=profile)}
 
     @_tool(server)
     def status() -> dict[str, Any]:
@@ -330,6 +336,132 @@ def _register_note_tools(server: MCPServer, service: Minime, *, profile: str) ->
             The new change.
         """
         return service.revert(change_id, reason=reason, profile=profile)
+
+
+def _register_skill_tools(server: MCPServer, service: Minime, *, profile: str) -> None:
+    """Register the skill read and manage tools.
+
+    Args:
+        server: The MCP server.
+        service: The minime front door.
+        profile: Client profile; decides which skills are visible.
+    """
+
+    @_tool(server)
+    def list_skills() -> dict[str, Any]:
+        """List the skills available to you, with a description of when to use each.
+
+        Returns:
+            Name, description and tags per skill.
+        """
+        return {"skills": service.list_skills(profile=profile)}
+
+    @_tool(server)
+    def get_skill(name: str) -> dict[str, Any]:
+        """Read a skill's instructions (SKILL.md) and the list of its extra files.
+
+        Args:
+            name: Skill name from list_skills.
+
+        Returns:
+            name, description, tags, content and files.
+        """
+        return service.get_skill(name, profile=profile)
+
+    @_tool(server)
+    def get_skill_file(name: str, path: str) -> dict[str, Any]:
+        """Read one extra file of a skill (e.g. a template it refers to).
+
+        Args:
+            name: Skill name.
+            path: File path from get_skill's files.
+
+        Returns:
+            The file's content.
+        """
+        return service.get_skill_file(name, path, profile=profile)
+
+    @_tool(server)
+    def create_skill(
+        name: str,
+        *,
+        description: str,
+        content: str,
+        reason: str,
+        tags: list[str] | None = None,
+        files: dict[str, str] | None = None,
+    ) -> dict[str, Any]:
+        """Create a skill. Takes effect immediately and can be reverted.
+
+        Args:
+            name: Lower case name with '-', e.g. 'meeting-notes'.
+            description: When an agent should use this skill (one or two sentences).
+            content: The instructions in markdown.
+            reason: Why you add it.
+            tags: Optional tags; profiles can select skills by tag.
+            files: Optional extra text files, e.g. {'template.md': '...'}.
+
+        Returns:
+            change_id, name, and whether your profile can see the new skill.
+        """
+        return service.create_skill(
+            name,
+            description=description,
+            content=content,
+            tags=tags or (),
+            files=files,
+            reason=reason,
+            profile=profile,
+        )
+
+    @_tool(server)
+    def update_skill(
+        name: str,
+        *,
+        reason: str,
+        description: str | None = None,
+        content: str | None = None,
+        tags: list[str] | None = None,
+        files: dict[str, str] | None = None,
+        remove_files: list[str] | None = None,
+    ) -> dict[str, Any]:
+        """Change a skill. Omitted fields stay as they are. Can be reverted.
+
+        Args:
+            name: Skill name.
+            reason: Why you change it.
+            description: New description.
+            content: New instructions (replaces the SKILL.md body).
+            tags: New tags.
+            files: Extra files to add or overwrite.
+            remove_files: Extra files to delete.
+
+        Returns:
+            change_id and name.
+        """
+        return service.update_skill(
+            name,
+            description=description,
+            content=content,
+            tags=tags,
+            files=files,
+            remove_files=remove_files or (),
+            reason=reason,
+            profile=profile,
+        )
+
+    @_tool(server)
+    def delete_skill(name: str, reason: str) -> dict[str, Any]:
+        """Delete a skill. revert(change_id) brings it back.
+
+        Args:
+            name: Skill name.
+            reason: Why you delete it.
+
+        Returns:
+            change_id and name.
+        """
+        return service.delete_skill(name, reason=reason, profile=profile)
 
 
 def _tool(server: MCPServer) -> Callable[[_ToolFn], _ToolFn]:

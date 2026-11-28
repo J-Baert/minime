@@ -153,6 +153,13 @@ Phases 1–3 make an **MVP that is usable right away**: searchable files plus no
 - **Notes:** `store/notes/<id>.md`, flat. The id is derived from the title (lower case, digits, `-`) and never changes; edits keep it. Front-matter: `id`, `title`, `tags`, `created`, `updated`, and `qmd.metadata.kind: note` (+ `tags` when present). Hand-written notes without front-matter are read too.
 - **Tools:** `add_note`, `edit_note` (omitted fields stay), `delete_note`, `history(path?)`, `revert(change_id)`. CLI: `minime history [path]`, `minime revert <change_id>`, so the user can undo agent changes without an agent.
 
+**Phase 4 as built** *(28 Nov 2026)*:
+- **Package format:** `store/skills/<name>/SKILL.md` plus optional text files. `SKILL.md` front-matter: `name`, `description`, `tags`, and `qmd.metadata` (`kind: skill`, `skill: <name>`, `tags`). minime adds `# <name>` when the body has no heading. Names: lower case letters, digits, `-`. Extra files: plain relative paths only (no `..`, no hidden parts, not `SKILL.md`), text only, at most 50 files of 500 000 characters.
+- **Profiles** (`profiles:` in `config.yaml`): an entry matches a skill **by name or by tag**; `all` matches everything; an unknown profile sees nothing. The local CLI (no profile) sees every skill. *Decided while building:* the plan's example (`copilot: [writing, meetings]`) did not say whether entries are names or categories; both work now.
+- **Invisible means absent:** a profile cannot list, read, update or delete a skill it cannot see; it gets "No skill named ...". Search results and `get` hide such skills too. A profile *can* create a skill it will not see afterwards; `create_skill` then returns `visible_to_you: false`.
+- **Versioning:** create, update and delete are one commit each, like notes, so `revert` works on them.
+- **Tools:** `list_skills`, `get_skill`, `get_skill_file`, `create_skill`, `update_skill` (omitted fields stay; `files` adds or overwrites, `remove_files` deletes), `delete_skill`.
+
 **`minime setup-models` (phase 2)** *(added after phase 0, spike §2.5)*: it runs `qmd pull` itself, with progress and a stall timeout. On corporate networks, HTTPS often goes through a TLS-inspecting proxy whose root CA Node does not trust. `qmd pull` then **hangs forever without an error**. On a stall or a certificate error, `setup-models` explains this. With the user's OK, it exports that inspection root from the macOS System keychain to `state/` and retries with `NODE_EXTRA_CA_CERTS`. That adds one CA; it never disables TLS verification. The download is logged as an external call.
 
 ## 7. Out of scope for v1
