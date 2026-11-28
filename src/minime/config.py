@@ -13,8 +13,9 @@ from minime.paths import DataLayout, write_text_inside
 
 DEFAULT_PORT = 8765
 DEFAULT_QMD_PORT = 8766
-DEFAULT_EMBED_MODEL = "hf:Qwen/Qwen3-Embedding-0.6B-GGUF/Qwen3-Embedding-0.6B-Q8_0.gguf"
-"""Multilingual (Dutch, English, French and German content is expected); see PLAN.md Q6."""
+DEFAULT_EMBED_MODEL = "hf:ggml-org/embeddinggemma-300M-GGUF/embeddinggemma-300M-Q8_0.gguf"
+"""qmd's own default. It matched or beat Qwen3-Embedding-0.6B on cross-lingual NL/EN/FR/DE
+queries at half the size; see PLAN.md Q6. Re-check on real documents."""
 SOURCE_NAME_PATTERN = r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$"
 """Source names double as folder names under ``mirror/``, so they are kept filesystem-safe."""
 

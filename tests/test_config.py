@@ -72,9 +72,9 @@ def test_config_with_duplicate_source_names_is_invalid() -> None:
         Config.model_validate({"sources": sources})
 
 
-def test_default_embed_model_is_multilingual_qwen3() -> None:
+def test_default_embed_model_is_embeddinggemma() -> None:
     assert Config().search.embed_model == DEFAULT_EMBED_MODEL
-    assert "Qwen3-Embedding" in DEFAULT_EMBED_MODEL
+    assert "embeddinggemma" in DEFAULT_EMBED_MODEL
 
 
 @pytest.mark.parametrize(
