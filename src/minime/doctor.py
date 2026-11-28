@@ -104,6 +104,9 @@ def run_checks(
         )
     checks.append(_check_serve(config, tools))
     checks.append(_check_external_services(config))
+    claude_agents = _check_claude_agents(layout.agents, home=home)
+    if claude_agents is not None:
+        checks.append(claude_agents)
     return checks
 
 
@@ -252,6 +255,40 @@ def _check_external_services(config: Config) -> Check:
         "warn",
         f"Switched on: {', '.join(enabled)}. Affected files are sent to that service.",
         "Turn them off under external_services in config.yaml if that was not intended.",
+    )
+
+
+def _check_claude_agents(agents: Path, *, home: Path) -> Check | None:
+    """Report whether Claude Code loads minime's agents (a link in ``~/.claude/agents/``).
+
+    Only reads: minime never creates the link itself (principle 2).
+
+    Args:
+        agents: minime's agent folder (``store/agents``).
+        home: The user's home folder.
+
+    Returns:
+        The check, or ``None`` when Claude Code is not set up for this user.
+    """
+    claude_dir = home / ".claude"
+    if not claude_dir.is_dir():
+        return None
+    target = agents.resolve()
+    folder = claude_dir / "agents"
+    linked = folder.is_dir() and (
+        folder.resolve() == target
+        or any(e.is_symlink() and e.resolve() == target for e in folder.iterdir())
+    )
+    if linked:
+        return Check(
+            "claude code agents", "ok", "Linked: minime's agents are Claude Code subagents."
+        )
+    return Check(
+        "claude code agents",
+        "warn",
+        "Not linked: Claude Code does not offer minime's agents as subagents "
+        "(they are still available through list_agents).",
+        f"Link them: `mkdir -p ~/.claude/agents && ln -s {agents} ~/.claude/agents/minime`.",
     )
 
 

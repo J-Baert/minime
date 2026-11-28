@@ -53,6 +53,18 @@ def test_init_with_default_root_creates_minime_in_home(
     assert "Created minime data folder" in capsys.readouterr().out
 
 
+def test_init_installs_builtin_routines_and_agents(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    home = _fake_home(tmp_path, monkeypatch)
+
+    cli.main(["init"])
+
+    out = capsys.readouterr().out
+    assert "Installed built-in agents: minime-researcher" in out
+    assert (home / "minime" / "store" / "agents" / "minime-researcher.md").is_file()
+
+
 def test_init_twice_reports_already_set_up(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:

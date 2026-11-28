@@ -11,6 +11,7 @@ from collections.abc import Sequence
 from importlib.metadata import version
 from pathlib import Path
 
+from minime.agents import install_builtin_agents
 from minime.cloud import detect_cloud_sync, read_icloud_synced_folders
 from minime.config import Config, load_config, write_config
 from minime.doctor import has_failures, run_checks
@@ -275,9 +276,13 @@ def _run_init(args: argparse.Namespace) -> int:
         return EXIT_ABORTED
     result = initialize_root(root, home=home)
     _report_init(result)
-    installed = install_routines(result.layout, GitStore(result.layout))
+    store = GitStore(result.layout)
+    installed = install_routines(result.layout, store)
     if installed:
         print(f"Installed built-in routines (as skills): {', '.join(installed)}")
+    agents = install_builtin_agents(result.layout, store)
+    if agents:
+        print(f"Installed built-in agents: {', '.join(agents)}")
     return EXIT_OK
 
 

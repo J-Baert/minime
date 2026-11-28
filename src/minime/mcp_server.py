@@ -50,6 +50,10 @@ step-by-step procedures for maintaining this knowledge layer. When the user asks
 these jobs, get_skill it and follow it.
 - Skills: list_skills shows the skills available to you; get_skill reads one before you \
 follow it. create_skill / update_skill / delete_skill maintain them (versioned like notes).
+- Agents: list_agents shows subagent definitions (name, description, tools, model). In Claude \
+Code, linked agents are already available as subagent types. Elsewhere, get_agent and give its \
+prompt to a subagent (or follow it yourself) for that task. create_agent / update_agent / \
+delete_agent maintain them (versioned like notes).
 - status shows what is indexed, running jobs, and which external services are switched on.
 """
 
@@ -71,6 +75,7 @@ def build_mcp_server(service: Minime, *, profile: str) -> MCPServer:
     _register_source_tools(server, service)
     _register_note_tools(server, service, profile=profile)
     _register_skill_tools(server, service, profile=profile)
+    _register_agent_tools(server, service, profile=profile)
     return server
 
 
@@ -554,6 +559,123 @@ def _register_skill_tools(server: MCPServer, service: Minime, *, profile: str) -
             change_id and name.
         """
         return service.skills.delete(name, reason=reason, profile=profile)
+
+
+def _register_agent_tools(server: MCPServer, service: Minime, *, profile: str) -> None:
+    """Register the subagent definition tools.
+
+    Args:
+        server: The MCP server.
+        service: The minime front door.
+        profile: Client profile; decides which agents are visible.
+    """
+
+    @_tool(server)
+    def list_agents() -> dict[str, Any]:
+        """List the subagent definitions available to you, with when to delegate to each.
+
+        Returns:
+            Name, description, tools, model and tags per agent.
+        """
+        return {"agents": service.agents.list(profile=profile)}
+
+    @_tool(server)
+    def get_agent(name: str) -> dict[str, Any]:
+        """Read a subagent definition, including its system prompt.
+
+        Args:
+            name: Agent name from list_agents.
+
+        Returns:
+            name, description, tools, model, tags, prompt and content (the whole file).
+        """
+        return service.agents.get(name, profile=profile)
+
+    @_tool(server)
+    def create_agent(
+        name: str,
+        *,
+        description: str,
+        prompt: str,
+        reason: str,
+        tools: list[str] | None = None,
+        model: str = "",
+        tags: list[str] | None = None,
+    ) -> dict[str, Any]:
+        """Create a subagent definition (Claude Code format). Can be reverted.
+
+        Args:
+            name: Lower case letters, digits and '-', e.g. 'contract-reviewer'.
+            description: When the main agent should delegate to it; be specific.
+            prompt: Its system prompt: role, steps, what to return.
+            reason: Why you add it.
+            tools: Tools it may use, e.g. ['Read', 'Grep', 'mcp__minime__search'];
+                omit to let it inherit every tool.
+            model: Optional model alias ('sonnet', 'opus', 'haiku', 'inherit') or id.
+            tags: Optional tags; profiles can select agents by tag.
+
+        Returns:
+            change_id, name, and whether your profile can see the new agent.
+        """
+        return service.agents.create(
+            name,
+            description=description,
+            prompt=prompt,
+            tools=tools or (),
+            model=model,
+            tags=tags or (),
+            reason=reason,
+            profile=profile,
+        )
+
+    @_tool(server)
+    def update_agent(
+        name: str,
+        *,
+        reason: str,
+        description: str | None = None,
+        prompt: str | None = None,
+        tools: list[str] | None = None,
+        model: str | None = None,
+        tags: list[str] | None = None,
+    ) -> dict[str, Any]:
+        """Change a subagent definition. Omitted fields stay as they are. Can be reverted.
+
+        Args:
+            name: Agent name.
+            reason: Why you change it.
+            description: New description.
+            prompt: New system prompt.
+            tools: New tool list; [] lets it inherit every tool.
+            model: New model; '' for the default.
+            tags: New tags.
+
+        Returns:
+            change_id and name.
+        """
+        return service.agents.update(
+            name,
+            description=description,
+            prompt=prompt,
+            tools=tools,
+            model=model,
+            tags=tags,
+            reason=reason,
+            profile=profile,
+        )
+
+    @_tool(server)
+    def delete_agent(name: str, reason: str) -> dict[str, Any]:
+        """Delete a subagent definition. revert(change_id) brings it back.
+
+        Args:
+            name: Agent name.
+            reason: Why you delete it.
+
+        Returns:
+            change_id and name.
+        """
+        return service.agents.delete(name, reason=reason, profile=profile)
 
 
 def _tool(server: MCPServer) -> Callable[[_ToolFn], _ToolFn]:

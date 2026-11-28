@@ -30,6 +30,7 @@ class DataLayout:
         store: Git repository holding everything agents and the user write.
         notes: Knowledge notes inside the store.
         skills: Skill library (``SKILL.md`` packages) inside the store.
+        agents: Subagent definitions (one ``<name>.md`` each) inside the store.
         state: Manifest, logs and the search index.
         config_file: The hand-editable ``config.yaml``.
         manifest_file: Per-source-file conversion record (``state/manifest.json``).
@@ -41,6 +42,7 @@ class DataLayout:
     store: Path
     notes: Path
     skills: Path
+    agents: Path
     state: Path
     config_file: Path
     manifest_file: Path
@@ -53,7 +55,15 @@ class DataLayout:
         Returns:
             The directories in creation order.
         """
-        return (self.root, self.mirror, self.store, self.notes, self.skills, self.state)
+        return (
+            self.root,
+            self.mirror,
+            self.store,
+            self.notes,
+            self.skills,
+            self.agents,
+            self.state,
+        )
 
     @property
     def collections(self) -> dict[str, Path]:
@@ -83,6 +93,7 @@ def build_layout(root: Path) -> DataLayout:
         store=store,
         notes=store / "notes",
         skills=store / "skills",
+        agents=store / "agents",
         state=state,
         config_file=resolved / CONFIG_FILENAME,
         manifest_file=state / MANIFEST_FILENAME,

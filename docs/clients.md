@@ -2,8 +2,8 @@
 
 `minime serve` serves one MCP endpoint per profile at
 `http://127.0.0.1:<server.port>/mcp/<profile>`. The default port is 8765 and the default profile is `claude`.
-Profiles come from `profiles:` in `~/minime/config.yaml` and decide which skills a client
-sees. All other tools are the same for every profile.
+Profiles come from `profiles:` in `~/minime/config.yaml` and decide which skills
+and agents a client sees. All other tools are the same for every profile.
 
 `minime serve` must be running for any client to work; `minime doctor` checks it.
 
@@ -17,6 +17,8 @@ claude mcp add --scope user --transport http minime http://127.0.0.1:8765/mcp/cl
   minime for the current project only.
 - Check: `claude mcp list` should show `minime` as connected while `serve` is running.
 - Remove: `claude mcp remove --scope user minime`.
+- Keep the name `minime`: the built-in `minime-researcher` agent calls tools named `mcp__minime__…`.
+- Subagents: `ln -s ~/minime/store/agents ~/.claude/agents/minime` (once) makes minime's agents Claude Code subagents. See the README, section Agents.
 
 ## Claude Desktop
 

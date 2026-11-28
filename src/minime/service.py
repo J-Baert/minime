@@ -15,6 +15,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from minime.agent_desk import AgentDesk
 from minime.catalog import Catalog
 from minime.config import Config, load_config, write_config
 from minime.errors import ConfigError, DocumentNotFoundError, MinimeError, QmdError
@@ -89,6 +90,7 @@ class Minime:
             allowed_for=self._allowed,
             on_change=self.schedule_reindex,
         )
+        self.agents = AgentDesk(layout, self.store, allowed_for=self._allowed)
         self.notes = NoteBook(layout, self.store, now=self._now)
         self.catalog = Catalog(layout, self.notes)
 
@@ -531,13 +533,13 @@ class Minime:
         return self._clock() if self._clock else datetime.now(UTC)
 
     def _allowed(self, profile: str | None) -> Collection[str] | None:
-        """Return a profile's skill entries; ``None`` for the local CLI (no profile).
+        """Return a profile's skill and agent entries; ``None`` for the local CLI (no profile).
 
         Args:
             profile: Client profile name, or ``None``.
 
         Returns:
-            The entries; an unknown profile sees no skills.
+            The entries; an unknown profile sees no skills and no agents.
         """
         if profile is None:
             return None

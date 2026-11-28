@@ -83,6 +83,10 @@ Status: draft, 27 Nov 2026; updated after the phase 0 spike (`docs/spikes/phase-
 - `list_skills()`, `get_skill(name)`, `get_skill_file(name, path)` (same pattern as BRAEN)
 - `create_skill(...)`, `update_skill(...)`, `delete_skill(...)` → `change_id`
 
+**Agents** *(phase 8)*
+- `list_agents()`, `get_agent(name)`: subagent definitions in Claude Code's format (name, description, tools, model, prompt)
+- `create_agent(...)`, `update_agent(...)`, `delete_agent(...)` → `change_id`
+
 **Versioning**
 - `history(path?, limit?)`: change_id, author (agent/user), time, reason
 - `revert(change_id)`: creates a new commit, so a revert can itself be undone
@@ -94,7 +98,7 @@ Status: draft, 27 Nov 2026; updated after the phase 0 spike (`docs/spikes/phase-
 - `find_similar_notes(id)`: closest notes in meaning, to spot duplicates
 
 **Skill configuration per agent**
-- Profiles in `config.yaml` decide which skills a client sees, e.g. `profiles: { claude: [all], copilot: [writing, meetings] }`.
+- Profiles in `config.yaml` decide which skills (and, since phase 8, agents) a client sees, e.g. `profiles: { claude: [all], copilot: [writing, meetings] }`.
 - The client picks a profile through the connection (URL path `/mcp/<profile>` or a stdio argument).
 
 ## 5. Safety guards
@@ -125,6 +129,7 @@ Status: draft, 27 Nov 2026; updated after the phase 0 spike (`docs/spikes/phase-
 | 5 | **Sync** | Watcher + rescan at startup and nightly. | Editing a Word file is searchable within seconds; changes made while the service was off are picked up at startup |
 | 6 | **Routines as skills** | First built-in routines: "process inbox folder", "turn meeting notes into a knowledge note", "find stale/duplicate notes". | An agent runs a routine end to end, and its changes can be reverted |
 | 7 | **Hardening** | Test suite, README, Claude Desktop + Claude Code config examples, logging, error handling. | A colleague can install it with the README alone |
+| 8 | **Subagents** *(added 28 Nov 2026, Jan)* | Subagent definitions in the store, served over MCP and loadable by Claude Code natively, plus one built-in agent. | A Claude Code session delegates to a minime agent that uses minime's tools, and an agent change can be reverted |
 
 Phases 1–3 make an **MVP that is usable right away**: searchable files plus notes that agents maintain.
 
@@ -199,6 +204,15 @@ Phases 1–3 make an **MVP that is usable right away**: searchable files plus no
 - **Error handling:** an unexpected exception in a tool is logged with its traceback and reaches the agent as a plain sentence; in the CLI it prints one line and exits 70 (`-v` shows the traceback); Ctrl-C exits 130. `serve` checks its own port before starting anything (before, it started qmd and logged "serving" before failing).
 - **Fixes found while hardening:** the Claude Desktop bridge did not pass on minime's instructions or version, so Desktop agents never learned about routines; `sync.nightly_at: 13:30` typed without quotes was read by YAML as the number 810 and rejected.
 - **Dependencies:** `uv tool install` ignores `uv.lock`, so `pyproject.toml` now caps the libraries whose APIs minime calls (`mcp<3`, `markitdown<0.2`, `httpx2<3`, `watchdog<8`) and declares `httpx2` and `olefile`, which minime imports directly.
+
+**Phase 8 as built** *(28 Nov 2026)*:
+- **Why:** Jan asked whether minime could also provide subagents to Claude sessions. An MCP server cannot register subagents in Claude Code; Claude Code reads them from `~/.claude/agents/`, `.claude/agents/` or plugins. So minime keeps the definitions and offers them two ways.
+- **Format:** `store/agents/<name>.md`, Claude Code's own subagent file: front-matter `name`, `description`, optional `tools` (one comma-separated string; omitted = inherit every tool) and `model`, plus minime's `tags`; the body is the system prompt. Unknown keys (e.g. `color`) are kept on update. Hand-written files are read leniently (`tools` as a list is fine). Symlinked files are ignored. Agents are **not** in the search index: `list_agents` is enough, and qmd stays as it was.
+- **Native in Claude Code:** the user links the folder once, `ln -s ~/minime/store/agents ~/.claude/agents/minime`; minime never writes into `~/.claude` (principle 2). *Spike:* Claude Code 2.1 loads agents from a symlinked subfolder of `.claude/agents/`, and ignores extra front-matter keys. `minime doctor` reports whether the link exists (only when `~/.claude` exists). Through the link Claude Code sees **every** agent; profiles only filter the MCP tools.
+- **Over MCP:** `list_agents`, `get_agent`, `create_agent`, `update_agent`, `delete_agent`, filtered by the same profile entries as skills (name, tag or `all`); an invisible agent behaves as missing. Every write is one commit, so `revert` and `history` work as for notes and skills.
+- **Built-in agent:** `minime-researcher` (read-only: `search`, `get`, `multi_get`, `list_notes`, `list_documents`) answers questions from the knowledge layer with `qmd://` sources, so search results stay out of the main conversation. `minime init` installs it like the routines (one change by `minime`, never overwritten). Its `tools` use the `mcp__minime__…` names, so it assumes the MCP server is registered as `minime` (as the README says).
+- **Risk noted:** an agent can create a subagent with broad tools, which Claude Code then offers natively through the link. This is the same trust level as skills; every such change is versioned, shows the profile that made it in `history`, and can be reverted.
+- **Done-when check:** headless Claude Code with only a project-level link and the MCP server: it delegated a question to `minime-researcher`, which called `mcp__minime__search` and `mcp__minime__get` and answered with the right `qmd://` source. Unit tests cover format, profiles, versioning, MCP, built-ins and the doctor check.
 
 **`minime setup-models` (phase 2)** *(added after phase 0, spike §2.5)*: it runs `qmd pull` itself, with progress and a stall timeout. On corporate networks, HTTPS often goes through a TLS-inspecting proxy whose root CA Node does not trust. `qmd pull` then **hangs forever without an error**. On a stall or a certificate error, `setup-models` explains this. With the user's OK, it exports that inspection root from the macOS System keychain to `state/` and retries with `NODE_EXTRA_CA_CERTS`. That adds one CA; it never disables TLS verification. The download is logged as an external call.
 

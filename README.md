@@ -4,7 +4,7 @@
 
 - It **mirrors** folders you choose (Word, PDF, PowerPoint, Excel, Outlook mails, …) into searchable text, and keeps that copy up to date.
 - It **searches** that copy by keyword and by meaning, across Dutch, English, French and German.
-- It keeps **notes** that agents write and maintain for you, and **skills**: reusable instructions for agents.
+- It keeps **notes** that agents write and maintain for you, **skills** (reusable instructions for agents) and **agents** (subagents Claude Code can delegate to).
 - Every change an agent makes is **versioned** and can be undone.
 
 ## What stays private
@@ -108,7 +108,7 @@ Claude Desktop starts `minime mcp`, which passes everything on to the running `m
 minime doctor
 ```
 
-Every line should say `ok`. Anything else comes with the command that fixes it.
+Every line should say `ok`. Anything else comes with the command that fixes it. (`claude code agents` only says `ok` after the optional link in [Agents](#agents-subagents).)
 
 ---
 
@@ -145,9 +145,26 @@ profiles:
   copilot: [writing, meeting]    # skills with these names or tags
 ```
 
+### Agents (subagents)
+
+minime keeps subagent definitions in `~/minime/store/agents/`, one `<name>.md` file each, in Claude Code's own format. It comes with one: `minime-researcher`, which looks things up in minime and returns a short answer with its sources, so the searching stays out of your main conversation.
+
+**Make them Claude Code subagents** by linking the folder once (minime never writes in `~/.claude` itself):
+
+```sh
+mkdir -p ~/.claude/agents
+ln -s ~/minime/store/agents ~/.claude/agents/minime
+```
+
+Start a new Claude Code session. Then *"ask minime-researcher what we agreed with ACME"*, or let Claude delegate by itself. `/agents` lists them.
+
+Ask Claude to *"create a minime agent that reviews contracts"* to add one; it is versioned and can be undone like a note. Other clients see them through `list_agents` and `get_agent`, filtered by `profiles` like skills. Through the link, Claude Code sees all of them.
+
+`minime-researcher` uses the tools `mcp__minime__…`, so register the MCP server under the name `minime`.
+
 ### Undo
 
-Every write by an agent is one git commit in `~/minime/store`, with a change id.
+Every write by an agent (to notes, skills or agents) is one git commit in `~/minime/store`, with a change id.
 
 ```sh
 minime history            # recent changes: id, who (agent/user), when, why
@@ -164,7 +181,7 @@ Edits you make yourself to notes or skills, in Finder or an editor, are recorded
 
 | Command | What it does |
 |---|---|
-| `minime init [--root DIR]` | Create the data folder, and install missing routines. Safe to run again. |
+| `minime init [--root DIR]` | Create the data folder, and install missing routines and agents. Safe to run again. |
 | `minime setup-models` | Download the search models (once). |
 | `minime serve` | Run minime: MCP server, file watcher, nightly rescan. |
 | `minime mcp --profile NAME` | stdio bridge to `serve`, for Claude Desktop. |
@@ -215,7 +232,8 @@ Supported files: `.pdf .docx .pptx .xlsx .xls .msg .eml .epub .ipynb .txt .md .j
 ├── mirror/        text copies of your sources (rebuilt from the originals when needed)
 ├── store/         git repository
 │   ├── notes/     knowledge notes (markdown)
-│   └── skills/    skills and routines (SKILL.md folders)
+│   ├── skills/    skills and routines (SKILL.md folders)
+│   └── agents/    subagent definitions (<name>.md, Claude Code format)
 └── state/         search index, manifest, logs, external-calls.log
 ```
 
@@ -276,7 +294,7 @@ Start with `minime doctor`. Then:
 ```sh
 cd minime && git pull
 uv tool install --force .
-minime init          # installs new routines; keeps your config, notes and edited skills
+minime init          # installs new routines and agents; keeps your config, notes and edits
 ```
 
 Then restart `minime serve`.
@@ -286,6 +304,7 @@ Then restart `minime serve`.
 ```sh
 launchctl bootout gui/$(id -u)/local.minime   # if you set up "Run at login"
 rm ~/Library/LaunchAgents/local.minime.plist   # idem
+rm ~/.claude/agents/minime                     # if you linked the agents
 claude mcp remove --scope user minime          # and remove "minime" from Claude Desktop's config
 uv tool uninstall minime
 rm -rf ~/minime                                # your notes and skills too: back them up first
