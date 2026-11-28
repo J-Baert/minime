@@ -10,17 +10,17 @@ from __future__ import annotations
 import logging
 import threading
 from collections.abc import Callable, Collection, Mapping, Sequence
-from dataclasses import asdict, dataclass
+from dataclasses import asdict
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, Protocol
+from typing import Any
 
 from minime.config import Config, load_config, write_config
 from minime.errors import ConfigError, DocumentNotFoundError, MinimeError, QmdError
 from minime.gitstore import Change, GitStore
 from minime.ingest.convert import Converter
 from minime.ingest.manifest import load_manifest
-from minime.ingest.pipeline import IngestReport, forget_source, run_ingest
+from minime.ingest.pipeline import forget_source, run_ingest, summarise_ingest
 from minime.jobs import JobRunner
 from minime.models import ModelStatus, are_models_ready, check_models, find_model_cache_dir
 from minime.note_book import NoteBook
@@ -28,8 +28,9 @@ from minime.paths import DataLayout, build_layout
 from minime.qmd import QmdCli, read_index_config
 from minime.search import (
     Document,
-    SearchHit,
+    SearchBackend,
     SearchMode,
+    SearchResults,
     build_query_body,
     parse_hits,
     parse_reference,
@@ -41,44 +42,6 @@ from minime.sources import add_source, build_source, remove_source
 logger = logging.getLogger(__name__)
 
 MAX_MULTI_GET = 20
-
-
-class SearchBackend(Protocol):
-    """What minime needs from the search engine (qmd's HTTP daemon, or a test fake)."""
-
-    def is_healthy(self) -> bool:
-        """Return whether the backend answers.
-
-        Returns:
-            Whether searches can run.
-        """
-        ...
-
-    def query(self, body: dict[str, Any]) -> dict[str, Any]:
-        """Run one search request.
-
-        Args:
-            body: qmd ``/query`` request body.
-
-        Returns:
-            qmd ``/query`` response body.
-        """
-        ...
-
-
-@dataclass(frozen=True, slots=True)
-class SearchResults:
-    """Hits plus how the search actually ran.
-
-    Attributes:
-        hits: The results, best first.
-        mode: The mode that ran (``hybrid`` falls back to ``keyword`` without models).
-        note: Explanation when the mode was changed; empty otherwise.
-    """
-
-    hits: tuple[SearchHit, ...]
-    mode: SearchMode
-    note: str = ""
 
 
 class Minime:
@@ -727,27 +690,6 @@ def _store_path(reference: str | None) -> str | None:
     if not reference:
         return None
     return reference.removeprefix("qmd://")
-
-
-def summarise_ingest(report: IngestReport) -> str:
-    """Return a one-line summary of an ingest report.
-
-    Args:
-        report: The report.
-
-    Returns:
-        E.g. ``"docs: 3 converted, 1 deleted, 10 unchanged"``.
-    """
-    parts = [f"{name}: removed" for name in report.removed_sources]
-    for source in report.sources:
-        if not source.available:
-            parts.append(f"{source.name}: unavailable")
-            continue
-        parts.append(
-            f"{source.name}: {source.count('converted')} converted, "
-            f"{source.count('deleted')} deleted, {source.n_unchanged} unchanged"
-        )
-    return "; ".join(parts) or "no sources"
 
 
 def _count_lines(path: Path) -> int:

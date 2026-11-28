@@ -480,3 +480,24 @@ def _utc_now() -> datetime:
         An aware datetime.
     """
     return datetime.now(UTC)
+
+
+def summarise_ingest(report: IngestReport) -> str:
+    """Return a one-line summary of an ingest report.
+
+    Args:
+        report: The report.
+
+    Returns:
+        E.g. ``"docs: 3 converted, 1 deleted, 10 unchanged"``.
+    """
+    parts = [f"{name}: removed" for name in report.removed_sources]
+    for source in report.sources:
+        if not source.available:
+            parts.append(f"{source.name}: unavailable")
+            continue
+        parts.append(
+            f"{source.name}: {source.count('converted')} converted, "
+            f"{source.count('deleted')} deleted, {source.n_unchanged} unchanged"
+        )
+    return "; ".join(parts) or "no sources"

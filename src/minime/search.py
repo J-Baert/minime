@@ -11,7 +11,7 @@ import urllib.parse
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
-from typing import Any, Literal
+from typing import Any, Literal, Protocol
 
 from minime.errors import DocumentNotFoundError, InvalidReferenceError
 from minime.paths import COLLECTION_NAMES, DataLayout, resolve_inside
@@ -213,3 +213,41 @@ def read_document(layout: DataLayout, reference: str) -> Document:
         content=content[:MAX_DOCUMENT_CHARS],
         truncated=truncated,
     )
+
+
+class SearchBackend(Protocol):
+    """What minime needs from the search engine (qmd's HTTP daemon, or a test fake)."""
+
+    def is_healthy(self) -> bool:
+        """Return whether the backend answers.
+
+        Returns:
+            Whether searches can run.
+        """
+        ...
+
+    def query(self, body: dict[str, Any]) -> dict[str, Any]:
+        """Run one search request.
+
+        Args:
+            body: qmd ``/query`` request body.
+
+        Returns:
+            qmd ``/query`` response body.
+        """
+        ...
+
+
+@dataclass(frozen=True, slots=True)
+class SearchResults:
+    """Hits plus how the search actually ran.
+
+    Attributes:
+        hits: The results, best first.
+        mode: The mode that ran (``hybrid`` falls back to ``keyword`` without models).
+        note: Explanation when the mode was changed; empty otherwise.
+    """
+
+    hits: tuple[SearchHit, ...]
+    mode: SearchMode
+    note: str = ""
