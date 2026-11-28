@@ -707,6 +707,7 @@ class Minime:
         if self._qmd is None:
             return "index: skipped (no qmd)"
         self._qmd.ensure_collections()
+        self._qmd.ensure_embed_model(self.load_config().search.embed_model)
         self._qmd.update()
         if not are_models_ready(self.model_statuses()):
             return "index: updated (keyword only; models missing)"

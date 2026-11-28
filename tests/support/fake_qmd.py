@@ -1,13 +1,16 @@
 """A stand-in for the ``qmd`` CLI, used by tests through a tiny shell wrapper.
 
-It records every call (argv, PWD, HF_ENDPOINT, NODE_EXTRA_CA_CERTS) as a JSON line in
+It records every call (argv, PWD, HF_ENDPOINT, NODE_EXTRA_CA_CERTS, QMD_CONFIG_DIR,
+QMD_TRUST_LOCAL_CONFIG) as a JSON line in
 ``$FAKE_QMD_LOG`` and imitates just enough behaviour:
 
 - ``init``: writes ``$PWD/.qmd/index.yml`` with three ``hf:`` models.
 - ``collection add <path> --name N --mask M`` / ``collection remove N``: edit index.yml.
 - ``update`` / ``embed``: succeed.
-- ``pull``: behaviour from ``$FAKE_QMD_PULL``: ``ok`` creates the model files in
-  ``$XDG_CACHE_HOME/qmd/models``, ``stall`` sleeps, ``cert`` fails with a TLS error.
+- ``pull``: behaviour from ``$FAKE_QMD_PULL``: ``ok`` creates the files of the models
+  named in index.yml in
+  ``$XDG_CACHE_HOME/qmd/models``, ``stall`` sleeps, ``spin`` redraws a spinner
+  forever (like a TLS-blocked ``qmd pull --progress``), ``cert`` fails with a TLS error.
 - ``mcp --http --host H --port P``: serves ``/health`` and ``/query`` (canned result).
 """
 
@@ -52,6 +55,8 @@ def main(argv: list[str]) -> int:
                     "cwd": os.getcwd(),
                     "hf_endpoint": os.environ.get("HF_ENDPOINT"),
                     "extra_ca": os.environ.get("NODE_EXTRA_CA_CERTS"),
+                    "config_dir": os.environ.get("QMD_CONFIG_DIR"),
+                    "trust_local": os.environ.get("QMD_TRUST_LOCAL_CONFIG"),
                 }
             )
             + "\n"
@@ -77,7 +82,7 @@ def main(argv: list[str]) -> int:
     if command in (["update"], ["embed"]):
         return 0
     if command == ["pull"]:
-        return _pull(os.environ.get("FAKE_QMD_PULL", "ok"))
+        return _pull(os.environ.get("FAKE_QMD_PULL", "ok"), index)
     if command == ["mcp"]:
         _serve(int(argv[argv.index("--port") + 1]), argv[argv.index("--host") + 1])
         return 0
@@ -85,16 +90,21 @@ def main(argv: list[str]) -> int:
     return 2
 
 
-def _pull(mode: str) -> int:
+def _pull(mode: str, index: Path) -> int:
     if mode == "stall":
         time.sleep(60)
+        return 0
+    if mode == "spin":
+        for idx in range(600):
+            print(f"\x1b[2K\x1b[1A\x1b[2K\x1b[G{'⠋⠙⠹⠸'[idx % 4]} Gathering information", flush=True)
+            time.sleep(0.1)
         return 0
     if mode == "cert":
         print("Error: SELF_SIGNED_CERT_IN_CHAIN self-signed certificate in chain", flush=True)
         return 1
     cache = Path(os.environ["XDG_CACHE_HOME"]) / "qmd" / "models"
     cache.mkdir(parents=True, exist_ok=True)
-    for uri in MODELS.values():
+    for uri in yaml.safe_load(index.read_text())["models"].values():
         user, file = uri.removeprefix("hf:").split("/")[0], uri.split("/")[-1]
         (cache / f"hf_{user}_{file}").write_bytes(b"gguf")
         print(f"downloaded {file}", flush=True)

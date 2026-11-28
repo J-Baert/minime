@@ -5,6 +5,19 @@ project-local index (``state/.qmd/``) through ``$PWD``, not the real working
 directory, and otherwise falls back to the user's global index. As a second
 safeguard, no qmd command except ``init`` runs before ``state/.qmd/index.yml`` exists.
 
+qmd's own config folder (normally ``~/.config/qmd``) is redirected to
+``state/qmd-config/``. qmd records approvals of project-local configs there
+(``trusted.json``), and would otherwise write to the user's global folder every
+time minime adds a collection. minime writes ``state/.qmd/index.yml`` itself, so
+it tells qmd to trust it (``QMD_TRUST_LOCAL_CONFIG``). Without that, qmd would
+silently fall back to its default models and skip the collections outside
+``state/`` as soon as the configured embedding model changes.
+
+The embedding model comes from minime's ``config.yaml`` and is written into
+``index.yml``. Vectors from different models do not mix, so ``state/embedded-model.txt``
+records which model the current vectors were made with, and a change forces a
+full re-embed.
+
 Except for ``setup-models``, qmd runs with ``HF_ENDPOINT`` pointed
 at a closed local port: if a model is missing, qmd fails locally instead of
 downloading it behind the user's back (the download is the one sanctioned
@@ -43,6 +56,8 @@ QMD_DIRNAME = ".qmd"
 INDEX_CONFIG_FILENAME = "index.yml"
 DAEMON_LOG_FILENAME = "qmd-daemon.log"
 DAEMON_PID_FILENAME = "qmd-daemon.pid"
+QMD_CONFIG_DIRNAME = "qmd-config"
+EMBEDDED_MODEL_FILENAME = "embedded-model.txt"
 COLLECTION_MASK = "**/*.md"
 CLOSED_HF_ENDPOINT = "http://127.0.0.1:9"
 """Port 9 (discard) is closed on macOS: a stray model download fails at once, locally."""
@@ -96,6 +111,8 @@ def build_qmd_env(
     """
     env = dict(os.environ)
     env["PWD"] = str(cwd)
+    env["QMD_CONFIG_DIR"] = str(cwd / QMD_CONFIG_DIRNAME)
+    env["QMD_TRUST_LOCAL_CONFIG"] = "1"
     if not allow_downloads:
         env["HF_ENDPOINT"] = CLOSED_HF_ENDPOINT
     if extra_ca is not None:
@@ -251,13 +268,56 @@ class QmdCli:
             added.append(name)
         return tuple(added)
 
+    def ensure_embed_model(self, uri: str) -> bool:
+        """Point the index at the configured embedding model.
+
+        Args:
+            uri: The model URI from ``config.yaml`` (``search.embed_model``).
+
+        Returns:
+            Whether ``index.yml`` was changed. A running daemon keeps the old
+            model until it restarts.
+        """
+        self.ensure_index()
+        path = self._index_config_path()
+        raw = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+        models = raw.get("models") or {}
+        if models.get("embed") == uri:
+            return False
+        raw["models"] = {**models, "embed": uri}
+        text = yaml.safe_dump(raw, sort_keys=False, allow_unicode=True)
+        write_text_inside(path, text, root=self._layout.state)
+        logger.info("qmd embedding model set to %s", uri)
+        return True
+
     def update(self) -> None:
         """Re-scan every collection's folder into the index (fast, no models)."""
         self.run("update")
 
     def embed(self) -> None:
-        """Compute vectors for new and changed documents (loads the embedding model)."""
-        self.run("embed")
+        """Compute vectors for new and changed documents (loads the embedding model).
+
+        When the index's embedding model differs from the one the existing vectors
+        were made with, every document is embedded again (``qmd embed -f``).
+        """
+        config = read_index_config(self._layout)
+        model = config.models.get("embed", "") if config else ""
+        marker = self._layout.state / EMBEDDED_MODEL_FILENAME
+        previous = marker.read_text(encoding="utf-8").strip() if marker.is_file() else ""
+        if previous == model:
+            self.run("embed")
+            return
+        logger.info("qmd re-embedding everything: model %r -> %r", previous, model)
+        self.run("embed", "-f")
+        write_text_inside(marker, f"{model}\n", root=self._layout.state)
+
+    def _index_config_path(self) -> Path:
+        """Return the location of qmd's project-local ``index.yml``.
+
+        Returns:
+            ``state/.qmd/index.yml``.
+        """
+        return self._layout.state / QMD_DIRNAME / INDEX_CONFIG_FILENAME
 
 
 class QmdHttp:

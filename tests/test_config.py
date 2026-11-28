@@ -5,7 +5,7 @@ from pathlib import Path
 import pytest
 from pydantic import ValidationError
 
-from minime.config import Config, Source, dump_config, load_config
+from minime.config import DEFAULT_EMBED_MODEL, Config, Source, dump_config, load_config
 from minime.errors import ConfigError
 
 
@@ -70,3 +70,23 @@ def test_config_with_duplicate_source_names_is_invalid() -> None:
 
     with pytest.raises(ValidationError, match=r"unique names, got duplicates \['docs'\]"):
         Config.model_validate({"sources": sources})
+
+
+def test_default_embed_model_is_multilingual_qwen3() -> None:
+    assert Config().search.embed_model == DEFAULT_EMBED_MODEL
+    assert "Qwen3-Embedding" in DEFAULT_EMBED_MODEL
+
+
+@pytest.mark.parametrize(
+    "uri",
+    [
+        "https://api.example.com/v1#text-embedding-3",
+        "hf:only-two/parts",
+        "/Users/someone/model.gguf",
+        "",
+    ],
+    ids=["remote-api", "incomplete-hf", "local-path", "empty"],
+)
+def test_embed_model_must_be_hugging_face_gguf(uri: str) -> None:
+    with pytest.raises(ValidationError, match=r"search\.embed_model|embed_model"):
+        Config.model_validate({"search": {"embed_model": uri}})

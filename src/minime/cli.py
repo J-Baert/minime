@@ -477,12 +477,13 @@ def _run_setup_models(args: argparse.Namespace) -> int:
     Returns:
         The exit code.
     """
-    layout, _ = _open_data_folder(args.root)
+    layout, config = _open_data_folder(args.root)
     cli = QmdCli(layout)
+    embed_model = config.search.embed_model
     print("Downloading the search models from Hugging Face (one time, about 2 GB).")
     print("No file content is sent; the download is logged in state/external-calls.log.")
     try:
-        result = setup_models(cli, on_output=_echo)
+        result = setup_models(cli, embed_model=embed_model, on_output=_echo)
     except ModelDownloadError as exc:
         if not exc.is_certificate_problem:
             raise
@@ -491,7 +492,7 @@ def _run_setup_models(args: argparse.Namespace) -> int:
         if not (args.trust_system_certificates or _ask_yes("Export and retry?")):
             return EXIT_ABORTED
         print(f"Exported system certificates to {export_system_certificates(layout)}")
-        result = setup_models(cli, on_output=_echo)
+        result = setup_models(cli, embed_model=embed_model, on_output=_echo)
     if result.downloaded:
         print("\nModels downloaded. Search now runs fully offline.")
     else:

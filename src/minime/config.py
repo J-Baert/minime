@@ -13,6 +13,8 @@ from minime.paths import DataLayout, write_text_inside
 
 DEFAULT_PORT = 8765
 DEFAULT_QMD_PORT = 8766
+DEFAULT_EMBED_MODEL = "hf:Qwen/Qwen3-Embedding-0.6B-GGUF/Qwen3-Embedding-0.6B-Q8_0.gguf"
+"""Multilingual (Dutch, English, French and German content is expected); see PLAN.md Q6."""
 SOURCE_NAME_PATTERN = r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$"
 """Source names double as folder names under ``mirror/``, so they are kept filesystem-safe."""
 
@@ -103,6 +105,17 @@ class SyncSettings(BaseModel):
     debounce_s: float = Field(default=2.0, gt=0, le=60)
 
 
+class SearchSettings(BaseModel):
+    """Which local model computes the vectors for semantic search."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    embed_model: str = Field(default=DEFAULT_EMBED_MODEL, pattern=r"^hf:[^/\s]+/[^/\s]+/\S+\.gguf$")
+    """A local GGUF model on Hugging Face (``hf:<user>/<repo>/<file>.gguf``). Remote
+    embedding URIs are refused: they would send document content off the machine.
+    Changing it needs ``minime setup-models``, then a full re-embed (automatic)."""
+
+
 class Config(BaseModel):
     """The whole ``config.yaml``."""
 
@@ -114,6 +127,7 @@ class Config(BaseModel):
     profiles: dict[str, tuple[str, ...]] = Field(default_factory=_build_default_profiles)
     server: ServerSettings = ServerSettings()
     sync: SyncSettings = SyncSettings()
+    search: SearchSettings = SearchSettings()
 
     @model_validator(mode="after")
     def check_source_names_unique(self) -> Config:

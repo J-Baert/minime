@@ -41,6 +41,7 @@ def run_serve(root: Path) -> None:
     jobs = JobRunner()
     qmd = QmdCli(layout)
     qmd.ensure_collections()
+    qmd.ensure_embed_model(config.search.embed_model)
     daemon = QmdDaemon(qmd, port=config.server.qmd_port)
     daemon.start()
     service = Minime(layout, jobs=jobs, qmd=qmd, search_backend=daemon.http)

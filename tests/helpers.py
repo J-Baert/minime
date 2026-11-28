@@ -7,16 +7,18 @@ from typing import Any
 
 import yaml
 
+from minime.config import DEFAULT_EMBED_MODEL
 from minime.init import initialize_root
 from minime.jobs import JobRunner
 from minime.paths import DataLayout
 from minime.service import Minime
 
 MODELS = {
-    "embed": "hf:ggml-org/embeddinggemma-300M-GGUF/embeddinggemma-300M-Q8_0.gguf",
+    "embed": DEFAULT_EMBED_MODEL,
     "generate": "hf:tobil/qmd-query-expansion-1.7B-gguf/qmd-query-expansion-1.7B-q4_k_m.gguf",
     "rerank": "hf:ggml-org/Qwen3-Reranker-0.6B-Q8_0-GGUF/qwen3-reranker-0.6b-q8_0.gguf",
 }
+"""What ``index.yml`` holds once minime has set the configured embedding model."""
 
 
 class FakeSearch:

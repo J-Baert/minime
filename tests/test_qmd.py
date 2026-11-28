@@ -16,12 +16,16 @@ from minime.paths import DataLayout, build_layout
 from minime.qmd import (
     CLOSED_HF_ENDPOINT,
     DAEMON_PID_FILENAME,
+    EMBEDDED_MODEL_FILENAME,
+    QMD_CONFIG_DIRNAME,
     QmdCli,
     QmdDaemon,
     QmdHttp,
     find_free_port,
     read_index_config,
 )
+
+_OTHER_MODEL = "hf:example/Other-Embedding-GGUF/other-embedding-q8_0.gguf"
 
 
 def _layout(tmp_path: Path) -> DataLayout:
@@ -60,6 +64,9 @@ def test_every_qmd_call_runs_in_state_with_matching_pwd_and_closed_hf_endpoint(
         (str(layout.state), CLOSED_HF_ENDPOINT)
     }
     assert {Path(str(c["cwd"])).resolve() for c in calls} == {layout.state.resolve()}
+    assert {(c["config_dir"], c["trust_local"]) for c in calls} == {
+        (str(layout.state / QMD_CONFIG_DIRNAME), "1")
+    }
 
 
 def test_qmd_commands_refuse_to_run_without_local_index(tmp_path: Path, fake_qmd: FakeQmd) -> None:
@@ -82,6 +89,42 @@ def test_collection_pointing_elsewhere_is_replaced(tmp_path: Path, fake_qmd: Fak
     config = read_index_config(layout)
     assert config is not None
     assert config.collections["notes"] == layout.notes
+
+
+def test_ensure_embed_model_sets_model_once_and_keeps_the_others(
+    tmp_path: Path, fake_qmd: FakeQmd
+) -> None:
+    layout = _layout(tmp_path)
+    cli = QmdCli(layout, executable=fake_qmd.executable)
+    cli.ensure_index()
+    before = read_index_config(layout)
+
+    changed = cli.ensure_embed_model(_OTHER_MODEL)
+    again = cli.ensure_embed_model(_OTHER_MODEL)
+
+    after = read_index_config(layout)
+    assert (changed, again) == (True, False)
+    assert before is not None
+    assert after is not None
+    assert after.models == {**before.models, "embed": _OTHER_MODEL}
+
+
+def test_embed_forces_full_reembed_only_when_model_changes(
+    tmp_path: Path, fake_qmd: FakeQmd
+) -> None:
+    layout = _layout(tmp_path)
+    cli = QmdCli(layout, executable=fake_qmd.executable)
+    cli.ensure_index()
+
+    cli.embed()
+    cli.embed()
+    cli.ensure_embed_model(_OTHER_MODEL)
+    cli.embed()
+
+    embeds = [c["argv"] for c in fake_qmd.calls() if c["argv"][0] == "embed"]
+    assert embeds == [["embed", "-f"], ["embed"], ["embed", "-f"]]
+    marker = layout.state / EMBEDDED_MODEL_FILENAME
+    assert marker.read_text(encoding="utf-8").strip() == _OTHER_MODEL
 
 
 def test_failed_qmd_command_raises_with_its_stderr(tmp_path: Path, fake_qmd: FakeQmd) -> None:
@@ -204,4 +247,28 @@ def test_real_qmd_indexes_locally_and_finds_document_by_keyword(
 
     assert [r["file"] for r in payload["results"]] == ["qmd://mirror/Mijn%20Docs/Plan%20X.docx.md"]
     assert (layout.state / ".qmd" / "index.yml").is_file()
-    assert not (tmp_path / "global-config" / "qmd" / "index.yml").exists()
+    assert not (tmp_path / "global-config").exists()
+
+
+@pytest.mark.slow
+@requires_qmd
+def test_real_qmd_keeps_indexing_mirror_after_embed_model_change(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """qmd re-arms its trust gate when a local model URI changes; minime must stay trusted.
+
+    Without that, qmd skips every collection outside ``state/`` (all of them) without
+    failing. No model is loaded: ``update`` only scans files.
+    """
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "global-config"))
+    layout = _layout(tmp_path)
+    cli = QmdCli(layout)
+    cli.ensure_collections()
+    cli.ensure_embed_model(_OTHER_MODEL)
+    (layout.mirror / "a.md").write_text("# A\n\nverlof\n", encoding="utf-8")
+
+    output = cli.run("update")
+
+    assert "Skipping" not in output
+    assert "Indexed: 1 new" in output
+    assert not (tmp_path / "global-config").exists()

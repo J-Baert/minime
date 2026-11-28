@@ -18,7 +18,7 @@ minime is a **personal knowledge layer**. It is a local MCP server that serves *
 - Python 3.11+, managed with `uv`
 - `mcp` (official Python SDK), `markitdown`, `watchdog`, `pyyaml`
 - `qmd` (npm `@tobilu/qmd`): a supervised HTTP daemon on `127.0.0.1` for search (`POST /query`), and the CLI for collections/update/embed/status. Index in `state/.qmd/`.
-  qmd finds its local index through `$PWD`, not the real working directory: only call it through `minime.qmd` (which sets `cwd` and `PWD` to `state/`), or it touches the user's global qmd index.
+  qmd finds its local index through `$PWD`, not the real working directory: only call it through `minime.qmd` (which sets `cwd` and `PWD` to `state/`, `QMD_CONFIG_DIR` to `state/qmd-config/` and `QMD_TRUST_LOCAL_CONFIG=1`), or it touches the user's global qmd config, or silently skips collections after a model change.
 - `lxml<6.2` is pinned (lxml 6.2 breaks markitdown on `.docx`); see `docs/spikes/phase-0.md`.
 - Tests: `pytest`. Lint/format: `ruff`.
 

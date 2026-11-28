@@ -15,8 +15,10 @@ from __future__ import annotations
 
 import logging
 import queue
+import re
 import subprocess
 import threading
+import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -37,6 +39,8 @@ MODEL_DOWNLOAD_SERVICE = "model_download"
 STALL_TIMEOUT_S = 90.0
 _CERT_MARKERS = ("CERT", "certificate", "SSL", "TLS")
 _READ_CHUNK = 4096
+_ANSI_ESCAPE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
+_SPINNER_GLYPHS = re.compile(r"[\u2800-\u28ff]")
 
 
 @dataclass(frozen=True, slots=True)
@@ -67,6 +71,7 @@ def system_ca_path(layout: DataLayout) -> Path:
 def setup_models(
     cli: QmdCli,
     *,
+    embed_model: str,
     model_cache_dir: Path | None = None,
     stall_timeout_s: float = STALL_TIMEOUT_S,
     on_output: Callable[[str], None] | None = None,
@@ -79,6 +84,7 @@ def setup_models(
 
     Args:
         cli: qmd CLI runner for the data folder.
+        embed_model: The configured embedding model (``search.embed_model``).
         model_cache_dir: qmd's model cache; the default location when omitted.
         stall_timeout_s: Abort the pull after this long without any output.
         on_output: Receives qmd's progress output as it arrives.
@@ -92,7 +98,7 @@ def setup_models(
             tells whether TLS inspection is the likely cause.
     """
     layout = cli.layout
-    cli.ensure_index()
+    cli.ensure_embed_model(embed_model)
     cache_dir = model_cache_dir or find_model_cache_dir()
     if _models_present(layout, cache_dir):
         return SetupResult(downloaded=False, used_system_ca=False)
@@ -165,6 +171,9 @@ def _run_pull(
 ) -> None:
     """Run ``qmd pull --progress`` and stop it when it stalls.
 
+    A spinner redraws the same line ("⠧ Gathering information") forever while a
+    TLS-inspected download hangs, so only output with *new* text counts as progress.
+
     Args:
         cli: qmd CLI runner.
         extra_ca: Extra PEM bundle for Node, or ``None``.
@@ -187,9 +196,11 @@ def _run_pull(
     reader = threading.Thread(target=_pump, args=(process.stdout, chunks), daemon=True)
     reader.start()
     output: list[str] = []
+    seen: set[str] = set()
+    last_progress = time.monotonic()
     while True:
         try:
-            chunk = chunks.get(timeout=stall_timeout_s)
+            chunk = chunks.get(timeout=max(0.0, last_progress + stall_timeout_s - time.monotonic()))
         except queue.Empty:
             process.kill()
             process.wait()
@@ -201,6 +212,10 @@ def _run_pull(
             break
         text = chunk.decode("utf-8", "replace")
         output.append(text)
+        new_lines = set(extract_progress_lines(text)) - seen
+        if new_lines:
+            seen |= new_lines
+            last_progress = time.monotonic()
         if on_output is not None:
             on_output(text)
     code = process.wait()
@@ -210,6 +225,20 @@ def _run_pull(
             f"qmd pull exited with {code}: {tail}",
             is_certificate_problem=any(marker in tail for marker in _CERT_MARKERS),
         )
+
+
+def extract_progress_lines(text: str) -> list[str]:
+    """Return the text lines of a chunk of progress output, without spinner noise. Pure.
+
+    Args:
+        text: Raw terminal output (may contain ANSI escapes and spinner glyphs).
+
+    Returns:
+        Non-empty lines with escapes, spinner glyphs and extra whitespace removed.
+    """
+    cleaned = _SPINNER_GLYPHS.sub("", _ANSI_ESCAPE.sub("\n", text))
+    lines = (" ".join(line.split()) for line in re.split(r"[\r\n]", cleaned))
+    return [line for line in lines if line]
 
 
 def _pump(stream: IO[bytes], chunks: queue.Queue[bytes]) -> None:
