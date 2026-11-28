@@ -10,6 +10,8 @@ network is only present when its ``external_services`` switch is on:
 - URL converters (YouTube, Wikipedia, Bing, RSS) and ``ZipConverter`` are never
   registered: minime mirrors local files, and archives are out of scope for v1.
 - ``ImageConverter`` gets no ``llm_client`` and no ``exiftool``, so it stays local.
+- Mail (``.msg``, ``.eml``) goes through minime's own converters in
+  ``minime.ingest.mail``, which keep CC, date, names and HTML-only bodies.
 
 Files are only ever passed by path to ``convert_local``, which opens them read-only.
 """
@@ -32,7 +34,6 @@ from markitdown.converters import (
     HtmlConverter,
     ImageConverter,
     IpynbConverter,
-    OutlookMsgConverter,
     PdfConverter,
     PlainTextConverter,
     PptxConverter,
@@ -42,6 +43,12 @@ from markitdown.converters import (
 
 from minime.config import ExternalServices
 from minime.errors import ExternalServiceError
+from minime.ingest.mail import (
+    MAIL_CONVERTER_VERSION,
+    MAIL_EXTENSIONS,
+    EmlMailConverter,
+    MsgMailConverter,
+)
 from minime.ingest.mirror import MIRROR_FORMAT_VERSION
 from minime.ingest.vocabulary import ConversionStatus
 
@@ -58,6 +65,7 @@ SUPPORTED_EXTENSIONS = (
             ".xlsx",
             ".xls",
             ".msg",
+            ".eml",
             ".epub",
             ".ipynb",
             ".txt",
@@ -140,7 +148,10 @@ class Converter:
             Converter version, mirror format and the services that apply to the file.
         """
         services = ",".join(select_services(rel_path, self._services))
-        return f"{CONVERTER_ID}|mirror-v{MIRROR_FORMAT_VERSION}|services={services}"
+        fingerprint = f"{CONVERTER_ID}|mirror-v{MIRROR_FORMAT_VERSION}|services={services}"
+        if rel_path.suffix.lower() in MAIL_EXTENSIONS:
+            fingerprint += f"|mail-v{MAIL_CONVERTER_VERSION}"
+        return fingerprint
 
     def convert(self, path: Path, *, rel_path: PurePosixPath, size: int) -> Conversion:
         """Convert one source file to markdown.
@@ -236,7 +247,8 @@ def build_markitdown(services: ExternalServices) -> MarkItDown:
         ImageConverter(),
         IpynbConverter(),
         PdfConverter(),
-        OutlookMsgConverter(),
+        MsgMailConverter(),
+        EmlMailConverter(),
         EpubConverter(),
         CsvConverter(),
     ):

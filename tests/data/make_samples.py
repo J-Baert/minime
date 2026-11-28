@@ -24,6 +24,9 @@ from pptx.chart.data import CategoryChartData
 from pptx.enum.chart import XL_CHART_TYPE
 from pptx.util import Inches as PInches
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from support.msg_builder import build_cfb, utf16  # noqa: E402
+
 OUT = Path(sys.argv[1])
 OUT.mkdir(parents=True, exist_ok=True)
 
@@ -186,14 +189,6 @@ def make_pdfs() -> None:
 
 
 # --- MSG (hand-built OLE/CFB, MS-OXMSG layout) -------------------------------
-FREESECT, ENDOFCHAIN, FATSECT = 0xFFFFFFFF, 0xFFFFFFFE, 0xFFFFFFFD
-NOSTREAM = 0xFFFFFFFF
-
-
-def _utf16(s: str) -> bytes:
-    return s.encode("utf-16-le")
-
-
 def make_msg() -> None:
     """Write a Unicode .msg with sender, to, cc, subject, date, plain + HTML body, 1 attachment."""
     sent = dt.datetime(2026, 11, 20, 14, 30, tzinfo=dt.timezone.utc)
@@ -212,105 +207,32 @@ def make_msg() -> None:
     # tree: (name, kind, data|children)   kind: 1 storage, 2 stream
     recip = ("__recip_version1.0_#00000000", 1, [
         ("__properties_version1.0", 2, b"\0" * 8),
-        ("__substg1.0_3001001F", 2, _utf16("Jan Collega")),
-        ("__substg1.0_39FE001F", 2, _utf16("collega@example.com")),
+        ("__substg1.0_3001001F", 2, utf16("Jan Collega")),
+        ("__substg1.0_39FE001F", 2, utf16("collega@example.com")),
     ])
     attach = ("__attach_version1.0_#00000000", 1, [
         ("__properties_version1.0", 2, b"\0" * 8),
-        ("__substg1.0_3707001F", 2, _utf16("offerte-v2.txt")),
+        ("__substg1.0_3707001F", 2, utf16("offerte-v2.txt")),
         ("__substg1.0_37010102", 2, b"Offerte v2: 22.500 EUR excl. btw."),
     ])
     html = ("<html><body><p>Hoi team,</p><p>Hierbij de <b>offerte v2</b>.</p>"
             "<table><tr><td>Totaal</td><td>22.500</td></tr></table></body></html>")
     tree = [
         ("__properties_version1.0", 2, top_props),
-        ("__substg1.0_0037001F", 2, _utf16("Offerte Gamma – versie 2")),
-        ("__substg1.0_0C1F001F", 2, _utf16("projectleider@example.com")),
-        ("__substg1.0_0C1A001F", 2, _utf16("Projectleider")),
-        ("__substg1.0_0E04001F", 2, _utf16("Jan Collega")),
-        ("__substg1.0_0E03001F", 2, _utf16("Finance Team")),
-        ("__substg1.0_1000001F", 2, _utf16(
+        ("__substg1.0_0037001F", 2, utf16("Offerte Gamma – versie 2")),
+        ("__substg1.0_0C1F001F", 2, utf16("projectleider@example.com")),
+        ("__substg1.0_0C1A001F", 2, utf16("Projectleider")),
+        ("__substg1.0_0E04001F", 2, utf16("Jan Collega")),
+        ("__substg1.0_0E03001F", 2, utf16("Finance Team")),
+        ("__substg1.0_1000001F", 2, utf16(
             "Hoi team,\r\n\r\nHierbij de offerte v2. Het totaal is 22.500 euro.\r\n"
             "Graag feedback vóór vrijdag.\r\n\r\nGroeten,\r\nProjectleider")),
         ("__substg1.0_10130102", 2, html.encode("utf-8")),
-        ("__substg1.0_001A001F", 2, _utf16("IPM.Note")),
+        ("__substg1.0_001A001F", 2, utf16("IPM.Note")),
         recip,
         attach,
     ]
-    (OUT / "offerte.msg").write_bytes(_build_cfb(tree))
-
-
-def _build_cfb(tree: list) -> bytes:
-    entries: list[dict] = [{"name": "Root Entry", "type": 5, "children": []}]
-    ministream = bytearray()
-
-    def add(nodes: list, parent_idx: int) -> None:
-        for name, kind, payload in nodes:
-            idx = len(entries)
-            e = {"name": name, "type": kind, "children": []}
-            entries.append(e)
-            entries[parent_idx]["children"].append(idx)
-            if kind == 2:
-                assert len(payload) < 4096
-                e["start"] = len(ministream) // 64
-                e["size"] = len(payload)
-                ministream.extend(payload + b"\0" * (-len(payload) % 64))
-            else:
-                add(payload, idx)
-
-    add(tree, 0)
-    for e in entries:  # sibling chain: sorted by (len, upper), linked as a right-leaning list
-        kids = sorted(e["children"], key=lambda i: (len(entries[i]["name"]),
-                                                    entries[i]["name"].upper()))
-        e["child"] = kids[0] if kids else NOSTREAM
-        for a, b in zip(kids, kids[1:] + [None]):
-            entries[a]["right"] = b if b is not None else NOSTREAM
-
-    n_mini = len(ministream) // 64
-    minifat = [i + 1 for i in range(n_mini)]
-    minifat[-1] = ENDOFCHAIN
-    # per-stream chains: break the sequential chain at each stream end
-    for e in entries:
-        if e["type"] == 2:
-            last = e["start"] + (e["size"] + 63) // 64 - 1
-            minifat[last] = ENDOFCHAIN
-    minifat_bytes = struct.pack(f"<{len(minifat)}I", *minifat)
-    minifat_bytes += b"\xff" * (-len(minifat_bytes) % 512)
-    ministream_bytes = bytes(ministream) + b"\0" * (-len(ministream) % 512)
-
-    n_dir = (len(entries) * 128 + 511) // 512
-    n_minifat = len(minifat_bytes) // 512
-    n_ms = len(ministream_bytes) // 512
-    fat_sector, dir_start = 0, 1
-    minifat_start = dir_start + n_dir
-    ms_start = minifat_start + n_minifat
-    total = ms_start + n_ms
-    assert total <= 128
-    fat = [FREESECT] * 128
-    fat[fat_sector] = FATSECT
-    for start, count in [(dir_start, n_dir), (minifat_start, n_minifat), (ms_start, n_ms)]:
-        for s in range(start, start + count):
-            fat[s] = s + 1
-        fat[start + count - 1] = ENDOFCHAIN
-
-    entries[0]["start"], entries[0]["size"] = ms_start, len(ministream)
-    dir_bytes = bytearray()
-    for e in entries:
-        name = _utf16(e["name"]) + b"\0\0"
-        dir_bytes += struct.pack(
-            "<64sHBBIII16sIQQIQ", name, len(name), e["type"], 1,
-            NOSTREAM, e.get("right", NOSTREAM), e["child"], b"", 0, 0, 0,
-            e.get("start", ENDOFCHAIN if e["type"] == 1 else 0), e.get("size", 0))
-    dir_bytes += (b"\0" * 64 + struct.pack("<HBBIII", 0, 0, 0, NOSTREAM, NOSTREAM, NOSTREAM)
-                  + b"\0" * 48) * ((n_dir * 512 - len(dir_bytes)) // 128)
-
-    difat = [fat_sector] + [FREESECT] * 108
-    header = struct.pack(
-        "<8s16sHHHHH6sIIIIIIIII", bytes.fromhex("D0CF11E0A1B11AE1"), b"", 0x3E, 3, 0xFFFE,
-        9, 6, b"", 0, 1, dir_start, 0, 4096, minifat_start, n_minifat, ENDOFCHAIN, 0,
-    ) + struct.pack("<109I", *difat)
-    return (header + struct.pack("<128I", *fat) + bytes(dir_bytes) + minifat_bytes
-            + ministream_bytes)
+    (OUT / "offerte.msg").write_bytes(build_cfb(tree))
 
 
 if __name__ == "__main__":
