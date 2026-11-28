@@ -6,11 +6,14 @@ from pathlib import Path
 from typing import Literal
 
 import yaml
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
 from minime.errors import ConfigError
+from minime.paths import DataLayout, write_text_inside
 
 DEFAULT_PORT = 8765
+SOURCE_NAME_PATTERN = r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$"
+"""Source names double as folder names under ``mirror/``, so they are kept filesystem-safe."""
 
 _HEADER = """\
 # minime configuration.
@@ -50,11 +53,16 @@ class ExternalServices(BaseModel):
 
 
 class Source(BaseModel):
-    """One read-only folder that minime mirrors and indexes."""
+    """One read-only folder that minime mirrors and indexes.
+
+    ``include`` and ``exclude`` hold glob patterns. A pattern without ``/`` matches
+    a file name anywhere in the folder; a pattern with ``/`` matches the path
+    relative to the folder, where ``**`` spans any number of sub-folders.
+    """
 
     model_config = ConfigDict(frozen=True, extra="forbid")
 
-    name: str = Field(min_length=1)
+    name: str = Field(pattern=SOURCE_NAME_PATTERN)
     path: Path
     include: tuple[str, ...] = ()
     exclude: tuple[str, ...] = ()
@@ -79,6 +87,22 @@ class Config(BaseModel):
     external_services: ExternalServices = ExternalServices()
     profiles: dict[str, tuple[str, ...]] = Field(default_factory=_build_default_profiles)
     server: ServerSettings = ServerSettings()
+
+    @model_validator(mode="after")
+    def check_source_names_unique(self) -> Config:
+        """Check that no two sources share a name, since a name is a mirror folder.
+
+        Returns:
+            The validated config.
+
+        Raises:
+            ValueError: If a source name appears more than once.
+        """
+        names = [source.name for source in self.sources]
+        duplicates = sorted({name for name in names if names.count(name) > 1})
+        if duplicates:
+            raise ValueError(f"sources must have unique names, got duplicates {duplicates!r}.")
+        return self
 
 
 def load_config(path: Path) -> Config:
@@ -114,3 +138,18 @@ def dump_config(config: Config) -> str:
     """
     data = config.model_dump(mode="json")
     return _HEADER + yaml.safe_dump(data, sort_keys=False, allow_unicode=True)
+
+
+def write_config(config: Config, *, layout: DataLayout) -> Path:
+    """Write ``config`` to the data folder's ``config.yaml``, through the path guard.
+
+    Hand-written comments in the existing file are not kept; the standard header is.
+
+    Args:
+        config: The config to write.
+        layout: The data folder to write into.
+
+    Returns:
+        The resolved path of the written file.
+    """
+    return write_text_inside(layout.config_file, dump_config(config), root=layout.root)

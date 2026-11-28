@@ -39,6 +39,7 @@ build-backend = "uv_build"
 line-length = 100
 target-version = "py311"
 src = ["src", "tests"]
+extend-exclude = ["tests/data"]  # generated fixtures and their throwaway generator
 
 [tool.ruff.lint]
 select = [

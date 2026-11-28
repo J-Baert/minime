@@ -2,7 +2,7 @@
 
 > Your personal knowledge layer: a local MCP server that serves **skills** and **knowledge** to AI agents. Agents can also maintain it.
 
-Status: draft, 27 Nov 2026; updated after the phase 0 spike (`docs/spikes/phase-0.md`). Background: `../2026-11-27_session-notes.md`.
+Status: draft, 27 Nov 2026; updated after the phase 0 spike (`docs/spikes/phase-0.md`) and phase 1 (28 Nov 2026). Background: `../2026-11-27_session-notes.md`.
 
 ---
 
@@ -33,7 +33,7 @@ Status: draft, 27 Nov 2026; updated after the phase 0 spike (`docs/spikes/phase-
 - **qmd collections:** `mirror` (converted sources), `notes` (the knowledge store) and `skills` (so skills are searchable too).
 - **qmd index location:** a project-local qmd index (`qmd init`) in `state/.qmd/`, so the index lives inside the data folder. qmd is always run with `cwd=state/`. The GGUF models stay in qmd's shared cache `~/.cache/qmd/models`, and the model URIs are pinned in `state/.qmd/index.yml`. *(Added after phase 0: the spike confirmed that project-local indexes work.)*
 - **Mirror document format** *(extended after phase 0, see spike report §2.2, §2.4, §3.2)*:
-  - **Front-matter, top level** (human-readable): `source_path`, `source_hash`, `source_mtime`, `converted_at`, `converter`, `external_services: []`.
+  - **Front-matter, top level** (human-readable): `source`, `source_path`, `source_rel_path`, `source_hash`, `source_size`, `source_mtime`, `converted_at`, `converter`, `mirror_format`, `status` (`ok`/`empty`/`failed`/`skipped`), `external_services: []`, plus `empty: true` and a `note` (why it failed or was skipped) when they apply. *(Fields after `source_mtime` added in phase 1.)*
   - **Front-matter, `qmd.metadata` block** (filterable in search): scalars and non-empty flat arrays **only**, e.g. `source_ext`, `source_name`, `uses_external_services: false`. **No empty arrays, nulls or nested objects**: qmd silently drops such a document from filtered search. So `external_services` is copied in only when it is non-empty.
   - **First heading written by minime**, e.g. the file name or a mail subject. qmd takes a document's title from its first heading, and markitdown's own first headings are generic ("Email Message", "Sheet1").
   - **Empty conversions are mirrored too.** A scan, image or other file that converts to no text still gets a mirror document (heading + front-matter + `empty: true`), so it can be found by name, and `status` lists it.
@@ -93,15 +93,16 @@ Status: draft, 27 Nov 2026; updated after the phase 0 spike (`docs/spikes/phase-
 
 ## 5. Safety guards
 
-- **Path guard:** every write path is resolved (symlinks included) and must fall under `store/`. Anything else is a hard error.
+- **Path guard:** every write path is resolved (symlinks included) and must fall under the narrowest folder it belongs to (`mirror/`, `state/` or `store/`). Anything else is a hard error. *(Phase 1:)* all writes go through `minime.paths` (`write_text_inside`, `append_text_inside`, `delete_inside`, `prune_empty_parents`). The guard root's own last component is not followed, so a `mirror/` replaced by a symlink to elsewhere is refused too.
 - Sources are only ever opened read-only, and no tool takes a source path as a write target.
 - Server binds to `127.0.0.1` only. So does the qmd daemon it supervises (explicit `--host 127.0.0.1`).
 - Every external call is logged to `state/external-calls.log` (time, file, service).
 
 *Added after phase 0 (spike §2.7, §3.4):*
 - **markitdown entry points:** only `convert_local` / `convert_stream`. Never `convert()` with a string, because a string that looks like a URL is fetched over the network.
-- **markitdown construction:** `MarkItDown(enable_plugins=False)` explicitly. `llm_client` / `docintel_endpoint` are passed only when the matching `external_services` flag is on.
-- **Audio files** are only handed to markitdown when `external_services.audio_transcription` is on. markitdown transcribes audio through Google automatically whenever `speech_recognition` + `pydub` are importable; there is no flag. If those packages are importable while the flag is off, `status` warns.
+- **markitdown construction:** *(changed in phase 1)* `MarkItDown(enable_builtins=False, enable_plugins=False)` plus an **explicit converter allowlist** (`minime.ingest.convert`). URL converters (YouTube, Wikipedia, Bing, RSS) and `ZipConverter` are never registered; `ImageConverter` gets no `llm_client` and no exiftool.
+- **Audio files** are only handed to markitdown when `external_services.audio_transcription` is on. markitdown transcribes audio through Google automatically whenever `speech_recognition` + `pydub` are importable; there is no flag. *Changed in phase 1:* instead of a `status` warning, `AudioConverter` is simply not registered while the switch is off, so no audio (not even inside another file) can reach Google. Audio files are still mirrored, as `skipped`, so they can be found by name. Switching it on without those packages installed is a config error.
+- **External services without settings are refused** *(phase 1)*: `llm_image_description` and `azure_document_intelligence` need an LLM client or an Azure endpoint, which `config.yaml` cannot express yet. Turning either on makes `ingest` stop with an error instead of silently doing nothing. `youtube_transcription` has no effect on local files and only logs a warning.
 - **qmd models must be local:** `status` checks that the three model URIs in `state/.qmd/index.yml` are `hf:` (downloaded GGUF files). Any `http(s)://` embed endpoint or `typesafe:` reranker counts as an external service, so it is shown in `status` and logged.
 - **The model download is the one sanctioned outbound call:** `minime setup-models` fetches the GGUF models from Hugging Face once. It is explicit, logged in `state/external-calls.log`, and no file content is sent. After that, search runs fully offline (proven in the spike under a network-denying sandbox).
 - **No network test:** a test converts a sample set with sockets blocked and asserts zero connection attempts.
@@ -120,6 +121,16 @@ Status: draft, 27 Nov 2026; updated after the phase 0 spike (`docs/spikes/phase-
 | 7 | **Hardening** | Test suite, README, Claude Desktop + Claude Code config examples, logging, error handling. | A colleague can install it with the README alone |
 
 Phases 1–3 make an **MVP that is usable right away**: searchable files plus notes that agents maintain.
+
+**Phase 1 as built** *(28 Nov 2026)*:
+- **CLI:** `minime source add <folder> [--name] [--include GLOB] [--exclude GLOB]`, `minime source list`, `minime source remove <name>`, `minime ingest [--source NAME] [--force]`. The phase 2 MCP tools `add_source`/`remove_source`/`list_sources` will call the same functions in `minime.sources`. `source add` rewrites `config.yaml`, so hand-written comments in it are lost (the standard header stays).
+- **Source names** double as folder names under `mirror/`: letters, digits, `-` and `_`, at most 64 characters, unique. Derived from the folder name when not given. A source may not lie inside the data folder; a source that *contains* it (e.g. the home folder) is fine, and scans skip the data folder.
+- **Selection:** hidden files and folders, Office lock files (`~$…`), symlinks and unsupported extensions are skipped. Globs without `/` match the file name anywhere; globs with `/` match the relative path, with `**` for any depth. Exclude wins over include. Files over 100 MB are mirrored as `skipped`.
+- **Mirror path:** `mirror/<source>/<relative path>.md`, keeping the original extension (`plan.pdf.md`), so `plan.pdf` and `plan.docx` never collide.
+- **Manifest** (`state/manifest.json`): per file the size, mtime, SHA-256, status, mirror path and a *fingerprint* (markitdown version + mirror format + the external services that apply to that file type). Same size and mtime and fingerprint → skipped without reading. Otherwise the file is hashed; the same hash only refreshes the manifest. A different fingerprint (markitdown upgrade, audio switched on) converts again.
+- **Failures** are mirrored with `status: failed` and the error in `note`, and are **not retried** until the file or the fingerprint changes, or `--force`. One broken file never stops a run.
+- **Deletes:** a deleted file loses its mirror document (empty folders are pruned). A source removed from the config loses its whole mirror folder. A source folder that is missing (e.g. an unmounted drive) is reported and its mirror is **kept**. Mirror files no manifest entry accounts for are swept.
+- **Archives** (`.zip`) are out of scope for v1.
 
 **`minime setup-models` (phase 2)** *(added after phase 0, spike §2.5)*: it runs `qmd pull` itself, with progress and a stall timeout. On corporate networks, HTTPS often goes through a TLS-inspecting proxy whose root CA Node does not trust. `qmd pull` then **hangs forever without an error**. On a stall or a certificate error, `setup-models` explains this. With the user's OK, it exports that inspection root from the macOS System keychain to `state/` and retries with `NODE_EXTRA_CA_CERTS`. That adds one CA; it never disables TLS verification. The download is logged as an external call.
 

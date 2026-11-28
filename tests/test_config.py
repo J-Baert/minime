@@ -3,6 +3,7 @@ from __future__ import annotations
 from pathlib import Path
 
 import pytest
+from pydantic import ValidationError
 
 from minime.config import Config, Source, dump_config, load_config
 from minime.errors import ConfigError
@@ -52,3 +53,20 @@ def test_load_config_with_broken_yaml_raises(tmp_path: Path) -> None:
 def test_load_config_with_missing_file_raises(tmp_path: Path) -> None:
     with pytest.raises(ConfigError, match=r"Cannot read config"):
         load_config(tmp_path / "absent.yaml")
+
+
+@pytest.mark.parametrize(
+    "name",
+    ["", "../up", "a/b", ".hidden", "x" * 65],
+    ids=["empty", "dotdot", "slash", "dot", "long"],
+)
+def test_source_name_must_be_folder_safe(name: str) -> None:
+    with pytest.raises(ValidationError, match=r"String should match pattern"):
+        Source(name=name, path=Path("/x"))
+
+
+def test_config_with_duplicate_source_names_is_invalid() -> None:
+    sources = [{"name": "docs", "path": "/a"}, {"name": "docs", "path": "/b"}]
+
+    with pytest.raises(ValidationError, match=r"unique names, got duplicates \['docs'\]"):
+        Config.model_validate({"sources": sources})

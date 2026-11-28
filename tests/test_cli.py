@@ -100,3 +100,95 @@ def test_init_on_foreign_folder_exits_with_error(
 
     assert code == cli.EXIT_ERROR
     assert "is not empty" in capsys.readouterr().err
+
+
+# --- ingest and source commands ----------------------------------------------
+
+
+def _initialised_root(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    home = _fake_home(tmp_path, monkeypatch)
+    root = home / "minime"
+    assert cli.main(["init", "--root", str(root)]) == cli.EXIT_OK
+    return root
+
+
+def _docs_folder(tmp_path: Path) -> Path:
+    folder = tmp_path / "Mijn Docs"
+    folder.mkdir()
+    (folder / "a.txt").write_text("Alpha", encoding="utf-8")
+    (folder / "song.mp3").write_bytes(b"x")
+    return folder
+
+
+def test_ingest_without_data_folder_tells_to_run_init(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _fake_home(tmp_path, monkeypatch)
+
+    code = cli.main(["ingest"])
+
+    assert code == cli.EXIT_ERROR
+    assert "run `minime init`" in capsys.readouterr().err
+
+
+def test_ingest_without_sources_explains_how_to_add_one(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    root = _initialised_root(tmp_path, monkeypatch)
+    capsys.readouterr()
+
+    assert cli.main(["ingest", "--root", str(root)]) == cli.EXIT_OK
+    assert "minime source add" in capsys.readouterr().out
+
+
+def test_source_add_ingest_list_remove_flow(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    root = _initialised_root(tmp_path, monkeypatch)
+    folder = _docs_folder(tmp_path)
+
+    assert cli.main(["source", "add", str(folder), "--root", str(root)]) == cli.EXIT_OK
+    assert cli.main(["ingest", "--root", str(root)]) == cli.EXIT_OK
+    assert cli.main(["source", "list", "--root", str(root)]) == cli.EXIT_OK
+    out_before_remove = capsys.readouterr().out
+    assert cli.main(["source", "remove", "Mijn-Docs", "--root", str(root)]) == cli.EXIT_OK
+
+    assert "Added source 'Mijn-Docs'" in out_before_remove
+    assert "Mijn-Docs: 2 converted (1 ok, 1 skipped)" in out_before_remove
+    assert "skipped  song.mp3: audio is only converted" in out_before_remove
+    assert f"Mijn-Docs\t{folder.resolve()}" in out_before_remove
+    assert not (root / "mirror" / "Mijn-Docs").exists()
+    assert (folder / "a.txt").read_text(encoding="utf-8") == "Alpha"
+
+
+def test_source_add_twice_exits_with_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    root = _initialised_root(tmp_path, monkeypatch)
+    folder = _docs_folder(tmp_path)
+    cli.main(["source", "add", str(folder), "--root", str(root)])
+
+    code = cli.main(["source", "add", str(folder), "--root", str(root), "--name", "other"])
+
+    assert code == cli.EXIT_ERROR
+    assert "is already source 'Mijn-Docs'" in capsys.readouterr().err
+
+
+def test_ingest_with_unsupported_external_service_exits_with_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    root = _initialised_root(tmp_path, monkeypatch)
+    cli.main(["source", "add", str(_docs_folder(tmp_path)), "--root", str(root)])
+    config = root / "config.yaml"
+    config.write_text(
+        config.read_text(encoding="utf-8").replace(
+            "llm_image_description: false", "llm_image_description: true"
+        ),
+        encoding="utf-8",
+    )
+
+    code = cli.main(["ingest", "--root", str(root)])
+
+    assert code == cli.EXIT_ERROR
+    assert "external_services.llm_image_description is on" in capsys.readouterr().err
+    assert not (root / "mirror" / "Mijn-Docs").exists()
