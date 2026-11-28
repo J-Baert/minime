@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import os
+import shutil
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -9,6 +11,8 @@ from minime.errors import PathGuardError
 
 DEFAULT_ROOT = Path("~/minime")
 CONFIG_FILENAME = "config.yaml"
+MANIFEST_FILENAME = "manifest.json"
+EXTERNAL_CALLS_FILENAME = "external-calls.log"
 
 
 @dataclass(frozen=True, slots=True)
@@ -23,6 +27,8 @@ class DataLayout:
         skills: Skill library (``SKILL.md`` packages) inside the store.
         state: Manifest, logs and the search index.
         config_file: The hand-editable ``config.yaml``.
+        manifest_file: Per-source-file conversion record (``state/manifest.json``).
+        external_calls_log: One JSON line per call to an external service.
     """
 
     root: Path
@@ -32,6 +38,8 @@ class DataLayout:
     skills: Path
     state: Path
     config_file: Path
+    manifest_file: Path
+    external_calls_log: Path
 
     @property
     def directories(self) -> tuple[Path, ...]:
@@ -54,14 +62,17 @@ def build_layout(root: Path) -> DataLayout:
     """
     resolved = root.expanduser().resolve()
     store = resolved / "store"
+    state = resolved / "state"
     return DataLayout(
         root=resolved,
         mirror=resolved / "mirror",
         store=store,
         notes=store / "notes",
         skills=store / "skills",
-        state=resolved / "state",
+        state=state,
         config_file=resolved / CONFIG_FILENAME,
+        manifest_file=state / MANIFEST_FILENAME,
+        external_calls_log=state / EXTERNAL_CALLS_FILENAME,
     )
 
 
@@ -69,7 +80,9 @@ def resolve_inside(path: Path, *, root: Path) -> Path:
     """Resolve a write target and check that it stays inside ``root``.
 
     Symlinks are followed before the check, so a link that points out of the data
-    folder is rejected just like ``..`` segments are.
+    folder is rejected just like ``..`` segments are. ``root`` itself is anchored
+    without following its last component: if ``root`` (say ``mirror/``) has been
+    replaced by a symlink to somewhere else, every target under it is rejected.
 
     Args:
         path: The intended write target, absolute or relative to ``root``.
@@ -81,7 +94,7 @@ def resolve_inside(path: Path, *, root: Path) -> Path:
     Raises:
         PathGuardError: If the resolved target is not ``root`` or below it.
     """
-    resolved_root = root.expanduser().resolve()
+    resolved_root = _anchor(root)
     candidate = path.expanduser()
     if not candidate.is_absolute():
         candidate = resolved_root / candidate
@@ -93,3 +106,108 @@ def resolve_inside(path: Path, *, root: Path) -> Path:
         )
         raise PathGuardError(message)
     return resolved
+
+
+def write_text_inside(path: Path, text: str, *, root: Path) -> Path:
+    """Write ``text`` to ``path`` atomically, after the path guard has approved it.
+
+    Missing parent folders are created. The text first goes to a temporary file
+    next to the target, which then replaces the target in one step, so a crash
+    never leaves a half-written file behind.
+
+    Args:
+        path: The write target, absolute or relative to ``root``.
+        text: Content to write, encoded as UTF-8.
+        root: The folder the target must stay inside.
+
+    Returns:
+        The resolved target that was written.
+
+    Raises:
+        PathGuardError: If the target resolves outside ``root``.
+    """
+    target = resolve_inside(path, root=root)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    temporary = target.with_name(f".{target.name}.tmp-{os.getpid()}")
+    temporary.write_text(text, encoding="utf-8")
+    temporary.replace(target)
+    return target
+
+
+def append_text_inside(path: Path, text: str, *, root: Path) -> Path:
+    """Append ``text`` to ``path``, after the path guard has approved it.
+
+    Args:
+        path: The file to append to, absolute or relative to ``root``.
+        text: Content to append, encoded as UTF-8.
+        root: The folder the target must stay inside.
+
+    Returns:
+        The resolved target that was appended to.
+
+    Raises:
+        PathGuardError: If the target resolves outside ``root``.
+    """
+    target = resolve_inside(path, root=root)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    with target.open("a", encoding="utf-8") as handle:
+        handle.write(text)
+    return target
+
+
+def delete_inside(path: Path, *, root: Path) -> bool:
+    """Delete a file or a whole folder, after the path guard has approved it.
+
+    Folders are removed with their contents; symlinks inside them are removed,
+    never followed. ``root`` itself can never be deleted.
+
+    Args:
+        path: The file or folder to delete, absolute or relative to ``root``.
+        root: The folder the target must stay inside.
+
+    Returns:
+        Whether something was deleted (``False`` if it did not exist).
+
+    Raises:
+        PathGuardError: If the target resolves outside ``root`` or is ``root`` itself.
+    """
+    target = resolve_inside(path, root=root)
+    if target == _anchor(root):
+        raise PathGuardError(f"Refusing to delete the folder {str(target)!r} itself.")
+    if target.is_dir():
+        shutil.rmtree(target)
+        return True
+    if target.exists():
+        target.unlink()
+        return True
+    return False
+
+
+def prune_empty_parents(path: Path, *, root: Path) -> None:
+    """Remove the empty folders between ``path`` and ``root``, deepest first.
+
+    Args:
+        path: A path inside ``root`` whose parent folders may now be empty.
+        root: The folder to stop at; it is never removed.
+
+    Raises:
+        PathGuardError: If ``path`` resolves outside ``root``.
+    """
+    resolved_root = _anchor(root)
+    current = resolve_inside(path, root=root).parent
+    while current != resolved_root and current.is_dir() and not any(current.iterdir()):
+        current.rmdir()
+        current = current.parent
+
+
+def _anchor(root: Path) -> Path:
+    """Resolve a guard root's parents, but not the root's own last component.
+
+    Args:
+        root: The folder writes must stay inside.
+
+    Returns:
+        The absolute root with its parent folders resolved.
+    """
+    expanded = root.expanduser().absolute()
+    return expanded.parent.resolve() / expanded.name

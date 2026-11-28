@@ -24,6 +24,7 @@ minime is a **personal knowledge layer**. It is a local MCP server that serves *
 ## Working conventions
 
 - Work **phase by phase** following `docs/PLAN.md`. Start with **phase 0** (spikes + scaffold) and write the spike findings to `docs/spikes/`.
+- Write files only through the guarded helpers in `minime.paths` (`write_text_inside`, `append_text_inside`, `delete_inside`), with the narrowest root (`mirror/`, `state/`, `store/`). Never `open(..., "w")` or `shutil` directly.
 - Tests **never** use real user folders. Always use `tmp_path` fixtures. Never hardcode user paths.
 - Make small commits with clear messages. **Ask Jan before you `git push`.**
 - If a plan decision turns out wrong in practice, update `docs/PLAN.md` (and note why) instead of silently diverging.

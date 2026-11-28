@@ -9,7 +9,7 @@ from pathlib import Path
 
 from minime.config import Config, dump_config
 from minime.errors import InitError
-from minime.paths import DataLayout, build_layout, resolve_inside
+from minime.paths import DataLayout, build_layout, resolve_inside, write_text_inside
 
 logger = logging.getLogger(__name__)
 
@@ -114,11 +114,9 @@ def _write_default_config(layout: DataLayout) -> list[Path]:
     Returns:
         The config path if it was written, else an empty list.
     """
-    target = resolve_inside(layout.config_file, root=layout.root)
-    if target.exists():
+    if resolve_inside(layout.config_file, root=layout.root).exists():
         return []
-    target.write_text(dump_config(Config()), encoding="utf-8")
-    return [target]
+    return [write_text_inside(layout.config_file, dump_config(Config()), root=layout.root)]
 
 
 def _initialize_store_repo(layout: DataLayout) -> list[Path]:
@@ -137,8 +135,7 @@ def _initialize_store_repo(layout: DataLayout) -> list[Path]:
     git_dir = store / ".git"
     if git_dir.exists():
         return []
-    gitignore = resolve_inside(store / ".gitignore", root=layout.root)
-    gitignore.write_text(_STORE_GITIGNORE, encoding="utf-8")
+    write_text_inside(store / ".gitignore", _STORE_GITIGNORE, root=layout.store)
     _run_git(store, "init", "--quiet", "--initial-branch=main")
     _run_git(store, "add", ".gitignore")
     _run_git(
