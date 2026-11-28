@@ -131,7 +131,9 @@ def render_skill_md(name: str, description: str, body: str, *, tags: Sequence[st
     clean_tags = list(dict.fromkeys(tag.strip().lower() for tag in tags if tag.strip()))
     metadata: dict[str, object] = {"kind": "skill", "skill": name}
     if clean_tags:
-        metadata["tags"] = clean_tags
+        metadata["tags"] = list(
+            clean_tags
+        )  # a copy: a shared list would be dumped as a YAML anchor
     front = {
         "name": name,
         "description": clean_description,

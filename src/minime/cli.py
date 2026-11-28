@@ -14,11 +14,13 @@ from pathlib import Path
 from minime.cloud import detect_cloud_sync, read_icloud_synced_folders
 from minime.config import Config, load_config, write_config
 from minime.errors import ConfigError, MinimeError, ModelDownloadError, QmdError
+from minime.gitstore import GitStore
 from minime.ingest.pipeline import IngestReport, SourceReport, forget_source, run_ingest
 from minime.init import InitResult, initialize_root
 from minime.jobs import JobRunner
 from minime.paths import DEFAULT_ROOT, DataLayout, build_layout
 from minime.qmd import QmdCli, QmdDaemon, QmdHttp, find_free_port, read_index_config
+from minime.routines import install_routines
 from minime.search import SearchMode
 from minime.serve import run_serve
 from minime.service import Minime
@@ -248,6 +250,9 @@ def _run_init(args: argparse.Namespace) -> int:
         return EXIT_ABORTED
     result = initialize_root(root, home=home)
     _report_init(result)
+    installed = install_routines(result.layout, GitStore(result.layout))
+    if installed:
+        print(f"Installed built-in routines (as skills): {', '.join(installed)}")
     return EXIT_OK
 
 

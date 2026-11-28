@@ -9,6 +9,9 @@ title, so search shows a meaningful title::
     tags: [acme, meeting]
     created: '2026-11-28T10:00:00+00:00'
     updated: '2026-11-28T10:00:00+00:00'
+    sources:
+    - uri: qmd://mirror/docs/Kick-off.docx.md
+      source_hash: 3f9a...
     qmd:
       metadata:
         kind: note
@@ -33,11 +36,27 @@ import yaml
 from minime.errors import InvalidReferenceError
 from minime.search import parse_reference
 
+MAX_SOURCES = 50
 NOTE_ID_PATTERN = re.compile(r"^[a-z0-9][a-z0-9-]{0,79}$")
 NOTE_SUFFIX = ".md"
 MAX_TITLE_CHARS = 200
 MAX_TAGS = 20
 _MAX_ID_CHARS = 80
+
+
+@dataclass(frozen=True, slots=True)
+class NoteSource:
+    """A mirrored document a note was written from.
+
+    Attributes:
+        uri: ``qmd://mirror/<path>`` (canonical, not percent-encoded).
+        source_hash: Hash of the original file when the note last used it; empty
+            if unknown (e.g. added by hand). A different current hash means the
+            original changed since.
+    """
+
+    uri: str
+    source_hash: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -51,6 +70,7 @@ class Note:
         created: When the note was created (aware).
         updated: When the note was last changed (aware).
         body: Markdown content below the heading.
+        sources: Mirrored documents the note was written from.
     """
 
     id: str
@@ -59,10 +79,17 @@ class Note:
     created: datetime
     updated: datetime
     body: str
+    sources: tuple[NoteSource, ...] = ()
 
 
 def build_note(
-    title: str, body: str, *, tags: Sequence[str], taken_ids: Collection[str], now: datetime
+    title: str,
+    body: str,
+    *,
+    tags: Sequence[str],
+    taken_ids: Collection[str],
+    now: datetime,
+    sources: Sequence[NoteSource] = (),
 ) -> Note:
     """Build a new note with an id derived from its title.
 
@@ -72,12 +99,14 @@ def build_note(
         tags: Tags; normalised to lower case, duplicates removed.
         taken_ids: Ids already used by other notes.
         now: Creation time (aware).
+        sources: Mirrored documents the note was written from.
 
     Returns:
         The note.
 
     Raises:
-        InvalidReferenceError: If the title is blank or too long, or tags are invalid.
+        InvalidReferenceError: If the title is blank or too long, or tags or sources
+            are invalid.
     """
     clean_title = _clean_title(title)
     return Note(
@@ -87,6 +116,7 @@ def build_note(
         created=now,
         updated=now,
         body=_strip_title_heading(body, clean_title),
+        sources=_check_sources(sources),
     )
 
 
@@ -97,6 +127,7 @@ def edit_note(
     title: str | None,
     tags: Sequence[str] | None,
     now: datetime,
+    sources: Sequence[NoteSource] | None = None,
 ) -> Note:
     """Return a note with new content; ``None`` keeps a field as it is.
 
@@ -106,6 +137,7 @@ def edit_note(
         title: New title, or ``None`` (the id never changes).
         tags: New tags, or ``None``.
         now: Change time (aware).
+        sources: New source list (replaces the old one), or ``None``.
 
     Returns:
         The updated note.
@@ -116,6 +148,7 @@ def edit_note(
         title=new_title,
         tags=normalise_tags(tags) if tags is not None else note.tags,
         body=_strip_title_heading(body, new_title) if body is not None else note.body,
+        sources=_check_sources(sources) if sources is not None else note.sources,
         updated=now,
     )
 
@@ -132,14 +165,19 @@ def render_note(note: Note) -> str:
     metadata: dict[str, object] = {"kind": "note"}
     if note.tags:
         metadata["tags"] = list(note.tags)
-    front = {
+    front: dict[str, object] = {
         "id": note.id,
         "title": note.title,
         "tags": list(note.tags),
         "created": note.created.isoformat(timespec="seconds"),
         "updated": note.updated.isoformat(timespec="seconds"),
-        "qmd": {"metadata": metadata},
     }
+    if note.sources:
+        front["sources"] = [
+            {"uri": s.uri, "source_hash": s.source_hash} if s.source_hash else {"uri": s.uri}
+            for s in note.sources
+        ]
+    front["qmd"] = {"metadata": metadata}
     text = yaml.safe_dump(front, sort_keys=False, allow_unicode=True, width=1_000)
     parts = [f"---\n{text}---", f"# {note.title}"]
     if note.body.strip():
@@ -170,6 +208,7 @@ def parse_note(note_id: str, text: str, *, fallback_time: datetime) -> Note:
         created=_parse_time(front.get("created"), fallback_time),
         updated=_parse_time(front.get("updated"), fallback_time),
         body=body.strip(),
+        sources=_parse_sources(front.get("sources")),
     )
 
 
@@ -239,6 +278,48 @@ def normalise_tags(tags: Sequence[str]) -> tuple[str, ...]:
             f"At most {MAX_TAGS} tags of up to 50 characters, got {list(tags)!r}."
         )
     return clean
+
+
+def _check_sources(sources: Sequence[NoteSource]) -> tuple[NoteSource, ...]:
+    """De-duplicate sources by uri (last one wins) and check their number.
+
+    Args:
+        sources: The sources.
+
+    Returns:
+        The sources in first-seen order.
+
+    Raises:
+        InvalidReferenceError: If there are more than ``MAX_SOURCES``.
+    """
+    by_uri = {source.uri: source for source in sources}
+    if len(by_uri) > MAX_SOURCES:
+        raise InvalidReferenceError(f"A note can name at most {MAX_SOURCES} sources.")
+    return tuple(by_uri.values())
+
+
+def _parse_sources(raw: object) -> tuple[NoteSource, ...]:
+    """Read the ``sources`` front-matter, tolerating hand-written forms.
+
+    Args:
+        raw: The value: a list of ``{uri, source_hash}`` mappings or plain uri strings.
+
+    Returns:
+        The sources; anything unreadable is skipped.
+    """
+    if not isinstance(raw, list):
+        return ()
+    sources = []
+    for item in raw:
+        if isinstance(item, str) and item.strip():
+            sources.append(NoteSource(uri=item.strip()))
+        elif isinstance(item, dict) and str(item.get("uri") or "").strip():
+            sources.append(
+                NoteSource(
+                    uri=str(item["uri"]).strip(), source_hash=str(item.get("source_hash") or "")
+                )
+            )
+    return tuple(sources)
 
 
 def _clean_title(title: str) -> str:

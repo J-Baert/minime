@@ -24,7 +24,7 @@ def _service(tmp_path: Path, *, search: FakeSearch | None = None) -> Minime:
 def _create(
     service: Minime, name: str, *, tags: tuple[str, ...] = (), profile: str = "claude"
 ) -> str:
-    return service.create_skill(
+    return service.skills.create(
         name,
         description=f"Use for {name}.",
         content="Do the thing.",
@@ -83,8 +83,8 @@ def test_create_get_update_delete_revert_skill(tmp_path: Path) -> None:
     service = _service(tmp_path)
     _create(service, "meeting-notes", tags=("meetings",))
 
-    skill = service.get_skill("meeting-notes")
-    service.update_skill(
+    skill = service.skills.get("meeting-notes")
+    service.skills.update(
         "meeting-notes",
         content="New steps.",
         files={"extra.md": "e"},
@@ -92,8 +92,8 @@ def test_create_get_update_delete_revert_skill(tmp_path: Path) -> None:
         reason="improve",
         profile="claude",
     )
-    updated = service.get_skill("meeting-notes")
-    deleted = service.delete_skill("meeting-notes", reason="gone", profile="claude")
+    updated = service.skills.get("meeting-notes")
+    deleted = service.skills.delete("meeting-notes", reason="gone", profile="claude")
     service.revert(deleted["change_id"], reason="back", profile="claude")
 
     assert skill["files"] == ["templates/t.md"]
@@ -101,7 +101,7 @@ def test_create_get_update_delete_revert_skill(tmp_path: Path) -> None:
     assert updated["files"] == ["extra.md"]
     assert "New steps." in updated["content"]
     assert updated["description"] == "Use for meeting-notes."
-    assert service.get_skill("meeting-notes")["files"] == ["extra.md"]
+    assert service.skills.get("meeting-notes")["files"] == ["extra.md"]
     assert not (service.layout.skills / "meeting-notes" / "templates").exists()
 
 
@@ -112,7 +112,7 @@ def test_profiles_see_only_their_skills(tmp_path: Path) -> None:
     _create(service, "finance")
 
     names = {
-        p: [s["name"] for s in service.list_skills(profile=p)]
+        p: [s["name"] for s in service.skills.list(profile=p)]
         for p in ("claude", "copilot", "empty")
     }
 
@@ -121,7 +121,7 @@ def test_profiles_see_only_their_skills(tmp_path: Path) -> None:
         "copilot": ["meeting-notes", "writing-style"],
         "empty": [],
     }
-    assert [s["name"] for s in service.list_skills()] == names["claude"]
+    assert [s["name"] for s in service.skills.list()] == names["claude"]
 
 
 def test_invisible_skill_cannot_be_read_changed_or_deleted(tmp_path: Path) -> None:
@@ -129,13 +129,13 @@ def test_invisible_skill_cannot_be_read_changed_or_deleted(tmp_path: Path) -> No
     _create(service, "finance")
 
     with pytest.raises(DocumentNotFoundError, match=r"No skill named 'finance'"):
-        service.get_skill("finance", profile="copilot")
+        service.skills.get("finance", profile="copilot")
     with pytest.raises(DocumentNotFoundError):
-        service.get_skill_file("finance", "templates/t.md", profile="copilot")
+        service.skills.get_file("finance", "templates/t.md", profile="copilot")
     with pytest.raises(DocumentNotFoundError):
-        service.update_skill("finance", content="x", reason="r", profile="copilot")
+        service.skills.update("finance", content="x", reason="r", profile="copilot")
     with pytest.raises(DocumentNotFoundError):
-        service.delete_skill("finance", reason="r", profile="copilot")
+        service.skills.delete("finance", reason="r", profile="copilot")
     with pytest.raises(DocumentNotFoundError):
         service.get("qmd://skills/finance/SKILL.md", profile="copilot")
     assert (service.layout.skills / "finance" / "SKILL.md").is_file()
@@ -161,7 +161,7 @@ def test_search_hides_skills_outside_profile(tmp_path: Path) -> None:
 def test_create_skill_reports_when_creator_cannot_see_it(tmp_path: Path) -> None:
     service = _service(tmp_path)
 
-    result = service.create_skill(
+    result = service.skills.create(
         "finance", description="d", content="c", reason="r", profile="copilot"
     )
 
@@ -177,7 +177,7 @@ def test_create_existing_or_invalid_skill_raises(tmp_path: Path) -> None:
     with pytest.raises(InvalidReferenceError, match=r"Skill name '../evil' is invalid"):
         _create(service, "../evil")
     with pytest.raises(InvalidReferenceError, match=r"plain relative path"):
-        service.create_skill(
+        service.skills.create(
             "ok",
             description="d",
             content="c",
@@ -196,7 +196,7 @@ def test_get_skill_file_refuses_symlink_out_of_skill(tmp_path: Path) -> None:
     (service.layout.skills / "finance" / "leak.md").symlink_to(secret)
 
     with pytest.raises(ValueError, match=r"outside the data folder"):
-        service.get_skill_file("finance", "leak.md")
+        service.skills.get_file("finance", "leak.md")
 
 
 # --- MCP: one server per profile ----------------------------------------------
@@ -235,3 +235,11 @@ def test_mcp_agent_adds_skill_and_reverts_it(tmp_path: Path) -> None:
             return [s["name"] for s in listed.structured_content["skills"]]
 
     assert anyio.run(scenario) == []
+
+
+def test_render_skill_md_writes_tags_without_yaml_anchors() -> None:
+    """Regression: the tag list was shared with qmd.metadata and dumped as &id001/*id001."""
+    text = render_skill_md("writing", "Write well.", "Body", tags=["style", "en"])
+
+    assert "&id" not in text
+    assert "*id" not in text

@@ -6,6 +6,7 @@ import pytest
 
 from minime.errors import InvalidReferenceError
 from minime.notes import (
+    NoteSource,
     build_note,
     derive_note_id,
     edit_note,
@@ -91,3 +92,41 @@ def test_derive_note_id_strips_path_characters_and_accents() -> None:
 def test_build_note_rejects_blank_title() -> None:
     with pytest.raises(InvalidReferenceError, match=r"title needs 1 to 200 characters"):
         build_note("  # ", "b", tags=[], taken_ids=set(), now=_T0)
+
+
+def test_note_sources_round_trip_through_front_matter() -> None:
+    sources = (
+        NoteSource("qmd://mirror/inbox/Offerte.msg.md", "abc"),
+        NoteSource("qmd://mirror/inbox/x.md"),
+    )
+    note = build_note("Offerte", "Body", tags=[], taken_ids=set(), now=_T0, sources=sources)
+
+    parsed = parse_note(note.id, render_note(note), fallback_time=_T1)
+
+    assert parsed.sources == sources
+
+
+def test_build_note_keeps_one_source_per_uri() -> None:
+    sources = [NoteSource("qmd://mirror/a.md", "old"), NoteSource("qmd://mirror/a.md", "new")]
+
+    note = build_note("A", "", tags=[], taken_ids=set(), now=_T0, sources=sources)
+
+    assert note.sources == (NoteSource("qmd://mirror/a.md", "new"),)
+
+
+def test_parse_note_accepts_hand_written_source_strings_and_skips_junk() -> None:
+    text = "---\ntitle: T\nsources:\n- qmd://mirror/a.md\n- 42\n- {other: x}\n---\n# T\n"
+
+    note = parse_note("t", text, fallback_time=_T0)
+
+    assert note.sources == (NoteSource("qmd://mirror/a.md"),)
+
+
+def test_edit_note_without_sources_keeps_them() -> None:
+    note = build_note(
+        "A", "", tags=[], taken_ids=set(), now=_T0, sources=[NoteSource("qmd://mirror/a.md")]
+    )
+
+    edited = edit_note(note, body="New", title=None, tags=None, now=_T1)
+
+    assert edited.sources == note.sources

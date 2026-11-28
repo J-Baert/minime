@@ -25,7 +25,7 @@ import logging
 import subprocess
 import threading
 import uuid
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from dataclasses import dataclass, field
 
 from minime.errors import ChangeNotFoundError, NoChangeError, RevertConflictError, StoreError
@@ -69,7 +69,7 @@ class Change:
         summary: What happened (the commit subject).
         reason: Why, as given by the agent.
         paths: Changed paths, relative to ``store/``.
-        reverts: The ``change_id`` this change undid, if it is a revert.
+        reverts: The ``change_id`` (or comma-separated ids) this change undid, if it is a revert.
     """
 
     change_id: str
@@ -207,31 +207,69 @@ class GitStore:
 
         Returns:
             The new change.
+        """
+        return self.revert_many([change_id], reason=reason, profile=profile)
+
+    def revert_many(self, change_ids: Sequence[str], *, reason: str, profile: str) -> Change:
+        """Undo several changes (e.g. one routine run) with one new commit; all or nothing.
+
+        The changes are undone newest first, so later edits come off before the
+        ones they built on.
+
+        Args:
+            change_ids: The changes to undo, in any order.
+            reason: Why they are undone.
+            profile: Client profile asking for the revert.
+
+        Returns:
+            The new change.
 
         Raises:
-            ChangeNotFoundError: If no commit carries that change id.
+            StoreError: If no change id is given.
+            ChangeNotFoundError: If a change id is unknown; nothing is changed.
             RevertConflictError: If later changes touched the same lines; nothing is changed.
         """
+        unique = list(dict.fromkeys(change_ids))
+        if not unique:
+            raise StoreError("Give at least one change_id to revert.")
         with self._lock:
-            sha, original = self._find_commit(change_id)
+            found = [(change_id, *self._find_commit(change_id)) for change_id in unique]
+            order = self._commit_order()
+            found.sort(key=lambda item: order[item[1]])
             self.commit_user_edits()
             try:
-                self._git("revert", "--no-commit", sha)
+                self._git("revert", "--no-commit", *(sha for _, sha, _ in found))
             except StoreError as exc:
                 with contextlib.suppress(StoreError):
                     self._git("revert", "--abort")
+                with contextlib.suppress(StoreError):
+                    self._discard_uncommitted()
+                ids = ", ".join(unique)
                 message = (
-                    f"Cannot revert {change_id}: later changes touched the same content. "
+                    f"Cannot revert {ids}: later changes touched the same content. "
                     "Edit the file instead, or revert the later changes first."
                 )
                 raise RevertConflictError(message) from exc
+            if len(found) == 1:
+                summary = f"revert: {found[0][2]}"
+            else:
+                summary = f"revert {len(found)} changes: " + "; ".join(s for _, _, s in found)
+            ids = ", ".join(change_id for change_id, _, _ in found)
             return self._commit_all(
-                summary=f"revert: {original}",
-                reason=reason or f"Revert {change_id}.",
+                summary=summary,
+                reason=reason or f"Revert {ids}.",
                 profile=profile,
                 author="agent",
-                reverts=change_id,
+                reverts=ids,
             )
+
+    def _commit_order(self) -> dict[str, int]:
+        """Return each commit's position, newest first.
+
+        Returns:
+            Commit sha to index (0 is the newest commit).
+        """
+        return {sha: idx for idx, sha in enumerate(self._git("rev-list", "HEAD").split())}
 
     def _find_commit(self, change_id: str) -> tuple[str, str]:
         """Return the commit sha and subject for a change id.

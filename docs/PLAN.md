@@ -74,8 +74,8 @@ Status: draft, 27 Nov 2026; updated after the phase 0 spike (`docs/spikes/phase-
 
 **Knowledge, manage** (writes only inside `store/notes/`)
 - `ingest(path?)`: reconvert one source or everything
-- `add_note(title, content, tags?, reason)` → `change_id`
-- `edit_note(id, content, reason)` → `change_id`
+- `add_note(title, content, tags?, sources?, reason)` → `change_id` *(`sources` added in phase 6)*
+- `edit_note(id, content?, title?, tags?, sources?, reason)` → `change_id`
 - `delete_note(id, reason)` → `change_id`
 - `reindex()`
 
@@ -86,6 +86,12 @@ Status: draft, 27 Nov 2026; updated after the phase 0 spike (`docs/spikes/phase-
 **Versioning**
 - `history(path?, limit?)`: change_id, author (agent/user), time, reason
 - `revert(change_id)`: creates a new commit, so a revert can itself be undone
+- `revert_many(change_ids)` *(phase 6)*: undoes several changes (e.g. one routine run) in one new commit, all or nothing
+
+**Catalog** *(phase 6, for routines)*
+- `list_documents(source?, without_notes?)`: mirrored documents and the notes written from each
+- `list_notes(tag?, stale_only?)`: notes with the state of their sources (`current`/`changed`/`unknown`/`missing`)
+- `find_similar_notes(id)`: closest notes in meaning, to spot duplicates
 
 **Skill configuration per agent**
 - Profiles in `config.yaml` decide which skills a client sees, e.g. `profiles: { claude: [all], copilot: [writing, meetings] }`.
@@ -173,6 +179,16 @@ Phases 1–3 make an **MVP that is usable right away**: searchable files plus no
 - **qmd's trust gate:** qmd treats a project-local `index.yml` as untrusted when it names custom models or collection folders outside its project (`state/`). Untrusted and without a terminal, qmd **silently skips those collections and falls back to its default models**. Until now this only worked because `qmd collection add` recorded an approval, in the user's **global** `~/.config/qmd/trusted.json`; switching the model would have re-armed the gate and quietly emptied every search. minime now sets `QMD_CONFIG_DIR=state/qmd-config` (qmd's own config and trust file stay in the data folder) and `QMD_TRUST_LOCAL_CONFIG=1` (minime writes that `index.yml` itself). A slow test with real qmd covers the model switch.
 - **`setup-models` stall guard fixed:** a TLS-blocked `qmd pull --progress` redraws a spinner forever, and every redraw counted as progress, so the 90 s guard never fired. Only output with new text counts now.
 - **Mail (Q7, option b-light):** minime's own converters in `minime/ingest/mail.py` replace markitdown's `.msg` converter and add `.eml`. A mail is mirrored as a header block (From with name and address, To, Cc, Date, attachment names) plus the body: the plain-text body, else the HTML body converted to markdown. Attachment content is not converted (b-full, later if needed); inline signature images and hidden attachments are left out of the list. Mails carry their own fingerprint suffix (`mail-v1`), so only mails are converted again.
+
+**Phase 6 as built** *(28 Nov 2026)*:
+- **Routines are skill packages** shipped in the package (`src/minime/routine_skills/`): `process-inbox`, `meeting-notes-to-note`, `tidy-notes`, tagged `routine`. `minime init` copies the missing ones into `store/skills/` as one change by author `minime`; after that they are ordinary skills (editable, versioned, revertable). An installed routine is never overwritten, so user edits survive; a deleted one comes back on the next `init`. Not installed by `serve`, so deleting one sticks until the user re-runs `init`.
+- **Provenance:** notes can name the mirrored documents they were written from (`sources`). minime stores each uri with the original's `source_hash` at that moment. That makes routines incremental and checkable without moving any original: `list_documents(without_notes=true)` is "the inbox still to process", and `list_notes(stale_only=true)` is "notes whose original changed or disappeared". Passing `sources` again in `edit_note` marks the note current.
+- **Undo a run:** `revert_many(change_ids)` reverts several changes newest first in one commit, all or nothing (an unknown id or a conflict changes nothing). Routines end by reporting their change_ids.
+- **Duplicates:** `find_similar_notes` runs a semantic search over the notes with the note's title and opening text. Measured live: the same content reworded scored ~0.6, the same content in another language ~0.5, related-but-different notes up to 0.5, so there is no safe automatic threshold. `tidy-notes` therefore always reads both notes and asks before merging or deleting.
+- **The inbox** is a source named `inbox`; minime never moves processed files (principle 2), the user clears the folder when they like.
+- **Done-when check:** `tests/test_routine_run.py` drives `process-inbox` through an MCP client (list → get → add_note with sources → nothing left → `revert_many` → all back). Live with real qmd: 6 inbox documents (incl. a `.msg`) became 6 notes, search over the notes worked cross-language, and one `revert_many` undid the run.
+- **Also fixed:** `render_skill_md` wrote the tag list twice as the same object, so YAML dumped anchors (`&id001`/`*id001`) into every tagged `SKILL.md`.
+- `service.py` split: skill tools moved to `SkillDesk` (`service.skills`), search types to `search.py`, the ingest summary to the pipeline.
 
 **`minime setup-models` (phase 2)** *(added after phase 0, spike §2.5)*: it runs `qmd pull` itself, with progress and a stall timeout. On corporate networks, HTTPS often goes through a TLS-inspecting proxy whose root CA Node does not trust. `qmd pull` then **hangs forever without an error**. On a stall or a certificate error, `setup-models` explains this. With the user's OK, it exports that inspection root from the macOS System keychain to `state/` and retries with `NODE_EXTRA_CA_CERTS`. That adds one CA; it never disables TLS verification. The download is logged as an external call.
 

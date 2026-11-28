@@ -37,8 +37,14 @@ names or codes. Then call get with a result's uri to read the whole document.
 - Sources: when the user asks to index a folder, call add_source with its path. minime \
 only ever reads source folders; it never changes, moves or deletes the user's files.
 - Notes: add_note / edit_note / delete_note write knowledge notes. Always give a short \
-reason. Every write returns a change_id; history lists changes and revert(change_id) undoes \
-one (a revert can be reverted too).
+reason, and pass sources (the qmd://mirror/... uris you used) when a note comes from \
+documents. Every write returns a change_id; history lists changes, revert(change_id) undoes \
+one and revert_many undoes several at once (a revert can be reverted too).
+- list_documents / list_notes / find_similar_notes show what is there: documents without \
+notes, notes whose original changed, and likely duplicates.
+- Routines: skills tagged 'routine' (process-inbox, meeting-notes-to-note, tidy-notes) are \
+step-by-step procedures for maintaining this knowledge layer. When the user asks for one of \
+these jobs, get_skill it and follow it.
 - Skills: list_skills shows the skills available to you; get_skill reads one before you \
 follow it. create_skill / update_skill / delete_skill maintain them (versioned like notes).
 - status shows what is indexed, running jobs, and which external services are switched on.
@@ -249,7 +255,7 @@ def _register_source_tools(server: MCPServer, service: Minime) -> None:
 
 
 def _register_note_tools(server: MCPServer, service: Minime, *, profile: str) -> None:
-    """Register ``add_note``, ``edit_note``, ``delete_note``, ``history`` and ``revert``.
+    """Register the note, versioning and catalog tools.
 
     Args:
         server: The MCP server.
@@ -259,7 +265,11 @@ def _register_note_tools(server: MCPServer, service: Minime, *, profile: str) ->
 
     @_tool(server)
     def add_note(
-        title: str, content: str, reason: str, tags: list[str] | None = None
+        title: str,
+        content: str,
+        reason: str,
+        tags: list[str] | None = None,
+        sources: list[str] | None = None,
     ) -> dict[str, Any]:
         """Create a knowledge note. Takes effect immediately and can be reverted.
 
@@ -268,19 +278,26 @@ def _register_note_tools(server: MCPServer, service: Minime, *, profile: str) ->
             content: The note in markdown.
             reason: Why you add it (shown in history).
             tags: Optional tags, e.g. ['acme', 'meeting'].
+            sources: uris of the mirrored documents you wrote it from (qmd://mirror/...).
+                minime remembers their current state, so list_notes can tell when an
+                original changed and list_documents can tell which documents have a note.
 
         Returns:
             change_id, note id and uri.
         """
-        return service.add_note(title, content, tags=tags or (), reason=reason, profile=profile)
+        return service.add_note(
+            title, content, tags=tags or (), sources=sources or (), reason=reason, profile=profile
+        )
 
     @_tool(server)
     def edit_note(
         id: str,
+        *,
         reason: str,
         content: str | None = None,
         title: str | None = None,
         tags: list[str] | None = None,
+        sources: list[str] | None = None,
     ) -> dict[str, Any]:
         """Change a note. Omitted fields stay as they are. Can be reverted.
 
@@ -290,12 +307,20 @@ def _register_note_tools(server: MCPServer, service: Minime, *, profile: str) ->
             content: New markdown content (replaces the whole body).
             title: New title (the id does not change).
             tags: New tags (replace the old ones).
+            sources: New list of source document uris (replaces the old list). Pass it
+                after updating a note from a changed original, so the note is current again.
 
         Returns:
             change_id, note id and uri.
         """
         return service.edit_note(
-            id, content=content, title=title, tags=tags, reason=reason, profile=profile
+            id,
+            content=content,
+            title=title,
+            tags=tags,
+            sources=sources,
+            reason=reason,
+            profile=profile,
         )
 
     @_tool(server)
@@ -337,6 +362,70 @@ def _register_note_tools(server: MCPServer, service: Minime, *, profile: str) ->
         """
         return service.revert(change_id, reason=reason, profile=profile)
 
+    @_tool(server)
+    def revert_many(change_ids: list[str], reason: str = "") -> dict[str, Any]:
+        """Undo several changes at once, e.g. everything one routine run did; all or nothing.
+
+        Args:
+            change_ids: The changes to undo (the change_ids your writes returned).
+            reason: Why you undo them.
+
+        Returns:
+            The new change (one change that can itself be reverted).
+        """
+        return service.revert_many(change_ids, reason=reason, profile=profile)
+
+    @_tool(server)
+    def list_documents(
+        source: str | None = None, without_notes: bool = False, limit: int = 50, offset: int = 0
+    ) -> dict[str, Any]:
+        """List mirrored documents, with the notes written from each one.
+
+        Args:
+            source: Only documents of this source (see list_sources), e.g. 'inbox'.
+            without_notes: Only documents that no note names as a source yet.
+            limit: Page size (at most 200).
+            offset: Documents to skip, for the next page.
+
+        Returns:
+            total and documents: uri, source, path, status (ok/empty/failed/skipped),
+            converted_at and notes (id and state: current/changed/unknown).
+        """
+        return service.list_documents(
+            source=source, without_notes=without_notes, limit=limit, offset=offset
+        )
+
+    @_tool(server)
+    def list_notes(
+        tag: str | None = None, stale_only: bool = False, limit: int = 50, offset: int = 0
+    ) -> dict[str, Any]:
+        """List knowledge notes with the state of the documents they were written from.
+
+        Args:
+            tag: Only notes with this tag.
+            stale_only: Only notes whose source changed or disappeared since.
+            limit: Page size (at most 200).
+            offset: Notes to skip, for the next page.
+
+        Returns:
+            total and notes: id, uri, title, tags, created, updated, sources (uri and state:
+            current/changed/unknown/missing) and stale.
+        """
+        return service.list_notes(tag=tag, stale_only=stale_only, limit=limit, offset=offset)
+
+    @_tool(server)
+    def find_similar_notes(id: str, limit: int = 5) -> dict[str, Any]:
+        """Find the notes closest in meaning to one note, e.g. to spot duplicates.
+
+        Args:
+            id: Note id or uri.
+            limit: Maximum number of similar notes.
+
+        Returns:
+            The note id, the search mode used, and similar notes (uri, title, score).
+        """
+        return service.find_similar_notes(id, limit=limit)
+
 
 def _register_skill_tools(server: MCPServer, service: Minime, *, profile: str) -> None:
     """Register the skill read and manage tools.
@@ -354,7 +443,7 @@ def _register_skill_tools(server: MCPServer, service: Minime, *, profile: str) -
         Returns:
             Name, description and tags per skill.
         """
-        return {"skills": service.list_skills(profile=profile)}
+        return {"skills": service.skills.list(profile=profile)}
 
     @_tool(server)
     def get_skill(name: str) -> dict[str, Any]:
@@ -366,7 +455,7 @@ def _register_skill_tools(server: MCPServer, service: Minime, *, profile: str) -
         Returns:
             name, description, tags, content and files.
         """
-        return service.get_skill(name, profile=profile)
+        return service.skills.get(name, profile=profile)
 
     @_tool(server)
     def get_skill_file(name: str, path: str) -> dict[str, Any]:
@@ -379,7 +468,7 @@ def _register_skill_tools(server: MCPServer, service: Minime, *, profile: str) -
         Returns:
             The file's content.
         """
-        return service.get_skill_file(name, path, profile=profile)
+        return service.skills.get_file(name, path, profile=profile)
 
     @_tool(server)
     def create_skill(
@@ -404,7 +493,7 @@ def _register_skill_tools(server: MCPServer, service: Minime, *, profile: str) -
         Returns:
             change_id, name, and whether your profile can see the new skill.
         """
-        return service.create_skill(
+        return service.skills.create(
             name,
             description=description,
             content=content,
@@ -439,7 +528,7 @@ def _register_skill_tools(server: MCPServer, service: Minime, *, profile: str) -
         Returns:
             change_id and name.
         """
-        return service.update_skill(
+        return service.skills.update(
             name,
             description=description,
             content=content,
@@ -461,7 +550,7 @@ def _register_skill_tools(server: MCPServer, service: Minime, *, profile: str) -
         Returns:
             change_id and name.
         """
-        return service.delete_skill(name, reason=reason, profile=profile)
+        return service.skills.delete(name, reason=reason, profile=profile)
 
 
 def _tool(server: MCPServer) -> Callable[[_ToolFn], _ToolFn]:

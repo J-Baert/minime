@@ -38,6 +38,10 @@ def test_server_lists_phase_two_tools(tmp_path: Path) -> None:
         "add_source",
         "remove_source",
         "list_sources",
+        "list_documents",
+        "list_notes",
+        "find_similar_notes",
+        "revert_many",
     }
 
 

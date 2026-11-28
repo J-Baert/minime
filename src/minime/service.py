@@ -9,12 +9,13 @@ from __future__ import annotations
 
 import logging
 import threading
-from collections.abc import Callable, Collection, Mapping, Sequence
+from collections.abc import Callable, Collection, Sequence
 from dataclasses import asdict
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from minime.catalog import Catalog
 from minime.config import Config, load_config, write_config
 from minime.errors import ConfigError, DocumentNotFoundError, MinimeError, QmdError
 from minime.gitstore import Change, GitStore
@@ -36,12 +37,14 @@ from minime.search import (
     parse_reference,
     read_document,
 )
+from minime.skill_desk import SkillDesk
 from minime.skill_library import SkillLibrary
 from minime.sources import add_source, build_source, remove_source
 
 logger = logging.getLogger(__name__)
 
 MAX_MULTI_GET = 20
+_SIMILAR_QUERY_CHARS = 500
 
 
 class Minime:
@@ -81,8 +84,13 @@ class Minime:
         self._clock = clock
         self._config_lock = threading.Lock()
         self.store = GitStore(layout)
-        self.skills = SkillLibrary(layout, self.store)
+        self.skills = SkillDesk(
+            SkillLibrary(layout, self.store),
+            allowed_for=self._allowed,
+            on_change=self.schedule_reindex,
+        )
         self.notes = NoteBook(layout, self.store, now=self._now)
+        self.catalog = Catalog(layout, self.notes)
 
     @classmethod
     def open(cls, root: Path, *, jobs: JobRunner, **kwargs: Any) -> Minime:
@@ -143,11 +151,10 @@ class Minime:
         body = build_query_body(
             query, mode=effective, collections=[collection] if collection else [], limit=limit
         )
-        allowed = self._allowed(profile)
         hits = tuple(
             hit
             for hit in parse_hits(self._search_backend.query(body))
-            if hit.collection != "skills" or self.skills.is_visible_path(hit.path, allowed=allowed)
+            if hit.collection != "skills" or self.skills.is_visible_path(hit.path, profile=profile)
         )
         return SearchResults(hits=hits, mode=effective, note=note)
 
@@ -166,7 +173,7 @@ class Minime:
         """
         collection, path = parse_reference(reference)
         if collection == "skills" and not self.skills.is_visible_path(
-            path.as_posix(), allowed=self._allowed(profile)
+            path.as_posix(), profile=profile
         ):
             raise DocumentNotFoundError(f"No document at {reference!r}.")
         return read_document(self.layout, reference)
@@ -313,7 +320,14 @@ class Minime:
     # --- notes and versioning ---------------------------------------------------
 
     def add_note(
-        self, title: str, content: str, *, tags: Sequence[str] = (), reason: str, profile: str
+        self,
+        title: str,
+        content: str,
+        *,
+        tags: Sequence[str] = (),
+        sources: Sequence[str] = (),
+        reason: str,
+        profile: str,
     ) -> dict[str, Any]:
         """Create a note in ``store/notes/`` as one versioned change.
 
@@ -321,13 +335,21 @@ class Minime:
             title: The note's title; its id is derived from it.
             content: Markdown body.
             tags: Optional tags.
+            sources: ``qmd://mirror/…`` uris of the documents the note was written from.
             reason: Why the note is added (kept in history).
             profile: Client profile making the change.
 
         Returns:
             The change id, note id and uri.
         """
-        change, note_id = self.notes.add(title, content, tags=tags, reason=reason, profile=profile)
+        change, note_id = self.notes.add(
+            title,
+            content,
+            tags=tags,
+            sources=self.catalog.resolve_sources(sources),
+            reason=reason,
+            profile=profile,
+        )
         return self._after_note_change(change, note_id=note_id)
 
     def edit_note(
@@ -337,16 +359,19 @@ class Minime:
         content: str | None = None,
         title: str | None = None,
         tags: Sequence[str] | None = None,
+        sources: Sequence[str] | None = None,
         reason: str,
         profile: str,
     ) -> dict[str, Any]:
-        """Change a note's content, title or tags as one versioned change.
+        """Change a note's content, title, tags or sources as one versioned change.
 
         Args:
             note: Note id or uri.
             content: New markdown body, or ``None`` to keep it.
             title: New title, or ``None`` to keep it (the id stays the same).
             tags: New tags, or ``None`` to keep them.
+            sources: New list of source uris (replaces the old list and records today's
+                state of each original), or ``None`` to keep them.
             reason: Why the note is changed.
             profile: Client profile making the change.
 
@@ -354,7 +379,13 @@ class Minime:
             The change id, note id and uri.
         """
         change, note_id = self.notes.edit(
-            note, content=content, title=title, tags=tags, reason=reason, profile=profile
+            note,
+            content=content,
+            title=title,
+            tags=tags,
+            sources=self.catalog.resolve_sources(sources) if sources is not None else None,
+            reason=reason,
+            profile=profile,
         )
         return self._after_note_change(change, note_id=note_id)
 
@@ -402,6 +433,82 @@ class Minime:
         self.schedule_reindex()
         return asdict(change)
 
+    def revert_many(
+        self, change_ids: Sequence[str], *, reason: str = "", profile: str
+    ) -> dict[str, Any]:
+        """Undo several changes (e.g. a whole routine run) as one new change; all or nothing.
+
+        Args:
+            change_ids: The changes to undo.
+            reason: Why they are undone.
+            profile: Client profile asking.
+
+        Returns:
+            The new change.
+        """
+        change = self.store.revert_many(change_ids, reason=reason, profile=profile)
+        self.schedule_reindex()
+        return asdict(change)
+
+    def list_documents(
+        self,
+        *,
+        source: str | None = None,
+        without_notes: bool = False,
+        limit: int = 50,
+        offset: int = 0,
+    ) -> dict[str, Any]:
+        """List mirrored documents and the notes written from them.
+
+        Args:
+            source: Only this source.
+            without_notes: Only documents that no note names as a source.
+            limit: Page size.
+            offset: Documents to skip.
+
+        Returns:
+            ``total`` and one page of ``documents``.
+        """
+        if source is not None and source not in {s.name for s in self.load_config().sources}:
+            raise ConfigError(f"No source named {source!r}; see list_sources.")
+        return self.catalog.list_documents(
+            source=source, without_notes=without_notes, limit=limit, offset=offset
+        )
+
+    def list_notes(
+        self, *, tag: str | None = None, stale_only: bool = False, limit: int = 50, offset: int = 0
+    ) -> dict[str, Any]:
+        """List notes with the state of the documents they were written from.
+
+        Args:
+            tag: Only notes with this tag.
+            stale_only: Only notes whose source changed or disappeared.
+            limit: Page size.
+            offset: Notes to skip.
+
+        Returns:
+            ``total`` and one page of ``notes``.
+        """
+        return self.catalog.list_notes(tag=tag, stale_only=stale_only, limit=limit, offset=offset)
+
+    def find_similar_notes(self, note: str, *, limit: int = 5) -> dict[str, Any]:
+        """Find the notes closest in meaning to one note (candidates for merging).
+
+        Args:
+            note: Note id or uri.
+            limit: Maximum number of similar notes.
+
+        Returns:
+            The note's id, the search mode used, and the similar notes, best first.
+        """
+        target = self.notes.read(note)
+        query = " ".join(f"{target.title} {target.body}".split())[:_SIMILAR_QUERY_CHARS]
+        mode: SearchMode = "semantic" if are_models_ready(self.model_statuses()) else "keyword"
+        results = self.search(query, mode=mode, collection="notes", limit=limit + 1)
+        own_uri = f"qmd://notes/{target.id}.md"
+        similar = [asdict(hit) for hit in results.hits if hit.uri != own_uri][:limit]
+        return {"id": target.id, "mode": results.mode, "similar": similar}
+
     def _after_note_change(self, change: Change, *, note_id: str) -> dict[str, Any]:
         """Queue a reindex and describe a note change for the caller.
 
@@ -423,139 +530,6 @@ class Minime:
         """
         return self._clock() if self._clock else datetime.now(UTC)
 
-    # --- skills -----------------------------------------------------------------
-
-    def list_skills(self, *, profile: str | None = None) -> list[dict[str, Any]]:
-        """List the skills a profile may see.
-
-        Args:
-            profile: Client profile; ``None`` (local CLI) sees every skill.
-
-        Returns:
-            Name, description and tags per skill.
-        """
-        return self.skills.list(allowed=self._allowed(profile))
-
-    def get_skill(self, name: str, *, profile: str | None = None) -> dict[str, Any]:
-        """Return a skill's ``SKILL.md`` and file list.
-
-        Args:
-            name: Skill name.
-            profile: Client profile.
-
-        Returns:
-            The skill.
-        """
-        return self.skills.get(name, allowed=self._allowed(profile))
-
-    def get_skill_file(self, name: str, path: str, *, profile: str | None = None) -> dict[str, Any]:
-        """Return one file of a skill.
-
-        Args:
-            name: Skill name.
-            path: File path inside the skill.
-            profile: Client profile.
-
-        Returns:
-            The file's text.
-        """
-        return self.skills.get_file(name, path, allowed=self._allowed(profile))
-
-    def create_skill(
-        self,
-        name: str,
-        *,
-        description: str,
-        content: str,
-        tags: Sequence[str] = (),
-        files: Mapping[str, str] | None = None,
-        reason: str,
-        profile: str,
-    ) -> dict[str, Any]:
-        """Create a skill package as one versioned change.
-
-        Args:
-            name: Skill name (lower case, digits, ``-``).
-            description: When an agent should use it.
-            content: Instructions (``SKILL.md`` body).
-            tags: Tags that profiles can select on.
-            files: Supporting text files, relative path to content.
-            reason: Why it is added.
-            profile: Client profile making the change.
-
-        Returns:
-            The change id and skill name.
-        """
-        change_id = self.skills.create(
-            name,
-            description=description,
-            content=content,
-            tags=tags,
-            files=files or {},
-            reason=reason,
-            profile=profile,
-        )
-        self.schedule_reindex()
-        return {"change_id": change_id, "name": name, "visible_to_you": self._sees(name, profile)}
-
-    def update_skill(
-        self,
-        name: str,
-        *,
-        description: str | None = None,
-        content: str | None = None,
-        tags: Sequence[str] | None = None,
-        files: Mapping[str, str] | None = None,
-        remove_files: Sequence[str] = (),
-        reason: str,
-        profile: str,
-    ) -> dict[str, Any]:
-        """Change a skill the profile can see, as one versioned change.
-
-        Args:
-            name: Skill name.
-            description: New description, or ``None``.
-            content: New instructions, or ``None``.
-            tags: New tags, or ``None``.
-            files: Files to add or overwrite.
-            remove_files: Files to delete.
-            reason: Why it is changed.
-            profile: Client profile making the change.
-
-        Returns:
-            The change id and skill name.
-        """
-        change_id = self.skills.update(
-            name,
-            description=description,
-            content=content,
-            tags=tags,
-            files=files or {},
-            remove_files=remove_files,
-            reason=reason,
-            profile=profile,
-            allowed=self._allowed(profile),
-        )
-        self.schedule_reindex()
-        return {"change_id": change_id, "name": name}
-
-    def delete_skill(self, name: str, *, reason: str, profile: str) -> dict[str, Any]:
-        """Delete a skill the profile can see (``revert`` restores it).
-
-        Args:
-            name: Skill name.
-            reason: Why it is deleted.
-            profile: Client profile making the change.
-
-        Returns:
-            The change id and skill name.
-        """
-        change_id = self.skills.delete(
-            name, reason=reason, profile=profile, allowed=self._allowed(profile)
-        )
-        self.schedule_reindex()
-        return {"change_id": change_id, "name": name}
-
     def _allowed(self, profile: str | None) -> Collection[str] | None:
         """Return a profile's skill entries; ``None`` for the local CLI (no profile).
 
@@ -568,18 +542,6 @@ class Minime:
         if profile is None:
             return None
         return self.load_config().profiles.get(profile, ())
-
-    def _sees(self, name: str, profile: str) -> bool:
-        """Return whether a profile can see a skill after a change.
-
-        Args:
-            name: Skill name.
-            profile: Client profile.
-
-        Returns:
-            Whether the skill is visible to the profile.
-        """
-        return self.skills.is_visible_path(f"{name}/SKILL.md", allowed=self._allowed(profile))
 
     # --- jobs -------------------------------------------------------------------
 

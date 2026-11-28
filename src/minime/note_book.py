@@ -11,6 +11,7 @@ from minime.gitstore import Change, GitStore
 from minime.notes import (
     NOTE_SUFFIX,
     Note,
+    NoteSource,
     build_note,
     edit_note,
     parse_note,
@@ -35,8 +36,34 @@ class NoteBook:
         self._store = store
         self._now = now
 
+    def read(self, reference: str) -> Note:
+        """Read one note.
+
+        Args:
+            reference: Note id or uri.
+
+        Returns:
+            The note.
+        """
+        return self._read(parse_note_id(reference))
+
+    def read_all(self) -> list[Note]:
+        """Read every note, sorted by id.
+
+        Returns:
+            The notes.
+        """
+        return [self._read(note_id) for note_id in sorted(self._ids())]
+
     def add(
-        self, title: str, content: str, *, tags: Sequence[str], reason: str, profile: str
+        self,
+        title: str,
+        content: str,
+        *,
+        tags: Sequence[str],
+        sources: Sequence[NoteSource] = (),
+        reason: str,
+        profile: str,
     ) -> tuple[Change, str]:
         """Create a note.
 
@@ -44,6 +71,7 @@ class NoteBook:
             title: The note's title; its id is derived from it.
             content: Markdown body.
             tags: Tags.
+            sources: Mirrored documents the note was written from.
             reason: Why the note is added.
             profile: Client profile making the change.
 
@@ -53,7 +81,14 @@ class NoteBook:
         with self._store.change(
             summary=f"add_note: {title}", reason=reason, profile=profile
         ) as done:
-            note = build_note(title, content, tags=tags, taken_ids=self._ids(), now=self._now())
+            note = build_note(
+                title,
+                content,
+                tags=tags,
+                taken_ids=self._ids(),
+                now=self._now(),
+                sources=sources,
+            )
             self._write(note.id, render_note(note))
         return done[0], note.id
 
@@ -64,6 +99,7 @@ class NoteBook:
         content: str | None,
         title: str | None,
         tags: Sequence[str] | None,
+        sources: Sequence[NoteSource] | None = None,
         reason: str,
         profile: str,
     ) -> tuple[Change, str]:
@@ -74,6 +110,7 @@ class NoteBook:
             content: New body, or ``None``.
             title: New title, or ``None``.
             tags: New tags, or ``None``.
+            sources: New source list (replaces the old one), or ``None``.
             reason: Why the note is changed.
             profile: Client profile making the change.
 
@@ -85,7 +122,12 @@ class NoteBook:
             summary=f"edit_note: {note_id}", reason=reason, profile=profile
         ) as done:
             updated = edit_note(
-                self._read(note_id), body=content, title=title, tags=tags, now=self._now()
+                self._read(note_id),
+                body=content,
+                title=title,
+                tags=tags,
+                now=self._now(),
+                sources=sources,
             )
             self._write(note_id, render_note(updated))
         return done[0], note_id
