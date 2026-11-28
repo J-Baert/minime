@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import contextlib
 import functools
+import logging
 from collections.abc import AsyncIterator, Callable, Sequence
 from dataclasses import asdict
 from importlib.metadata import version
@@ -25,6 +26,8 @@ from starlette.routing import BaseRoute, Route
 from minime.errors import MinimeError
 from minime.search import SearchMode
 from minime.service import Minime
+
+logger = logging.getLogger(__name__)
 
 SERVER_NAME = "minime"
 _ToolFn = TypeVar("_ToolFn", bound=Callable[..., Any])
@@ -558,7 +561,8 @@ def _tool(server: MCPServer) -> Callable[[_ToolFn], _ToolFn]:
 
     ``MinimeError`` and validation errors carry messages written for the caller
     (what, where, expected, got); the SDK would otherwise replace them with a
-    generic "Error executing tool".
+    generic "Error executing tool". Any other exception is a bug: its traceback
+    goes to the log and the agent gets a plain description.
 
     Args:
         server: The MCP server to register on.
@@ -574,6 +578,14 @@ def _tool(server: MCPServer) -> Callable[[_ToolFn], _ToolFn]:
                 return fn(*args, **kwargs)
             except (MinimeError, ValidationError) as exc:
                 raise ToolError(str(exc)) from exc
+            except Exception as exc:  # tool boundary: log the traceback, tell the agent plainly
+                logger.exception("Tool %s failed unexpectedly", fn.__name__)
+                message = (
+                    f"minime hit an unexpected error in {fn.__name__} "
+                    f"({type(exc).__name__}: {exc}). The details are in minime's log "
+                    "(state/logs/minime.log); please tell the user."
+                )
+                raise ToolError(message) from exc
 
         server.add_tool(wrapper)
         return fn

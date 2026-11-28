@@ -58,7 +58,10 @@ def check_daemon(port: int) -> None:
 
 
 def build_proxy_server(upstream: Client) -> Server[Any]:
-    """Build a stdio-side server whose tools are the upstream server's tools.
+    """Build a stdio-side server whose tools, version and instructions are the upstream server's.
+
+    The instructions matter: they tell the agent how to use minime (and that the
+    routines exist), and Claude Desktop only ever talks to this side.
 
     Args:
         upstream: A connected client for the daemon (or, in tests, any server).
@@ -77,7 +80,14 @@ def build_proxy_server(upstream: Client) -> Server[Any]:
     ) -> types.CallToolResult:
         return await upstream.call_tool(params.name, params.arguments)
 
-    return Server(SHIM_NAME, on_list_tools=list_tools, on_call_tool=call_tool)
+    info = upstream.server_info
+    return Server(
+        SHIM_NAME,
+        version=info.version if info else "",
+        instructions=upstream.instructions,
+        on_list_tools=list_tools,
+        on_call_tool=call_tool,
+    )
 
 
 async def run_shim(*, port: int, profile: str) -> None:

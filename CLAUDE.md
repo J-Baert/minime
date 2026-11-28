@@ -3,6 +3,7 @@
 minime is a **personal knowledge layer**. It is a local MCP server that serves **skills** and **knowledge** to AI agents. Agents can also maintain it: add, edit, delete and revert.
 
 - **Plan:** `docs/PLAN.md`. Read it first. It contains the architecture, the MCP surface, the phases and the open questions.
+- **Users:** `README.md` is the install and usage guide; keep it true when commands, config or defaults change.
 - **Background and decisions:** `../2026-11-27_session-notes.md` (outside the repo, in the parent folder).
 
 ## Non-negotiable principles

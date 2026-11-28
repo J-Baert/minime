@@ -9,6 +9,7 @@ from minime.paths import (
     append_text_inside,
     build_layout,
     delete_inside,
+    open_log_handler_inside,
     prune_empty_parents,
     resolve_inside,
     write_text_inside,
@@ -147,3 +148,11 @@ def test_prune_empty_parents_stops_at_root_and_at_non_empty_folder(tmp_path: Pat
 
     assert not (tmp_path / "a" / "b").exists()
     assert (tmp_path / "a" / "keep.md").exists()
+
+
+def test_open_log_handler_inside_refuses_paths_outside_root(tmp_path: Path) -> None:
+    root = tmp_path / "state"
+    root.mkdir()
+
+    with pytest.raises(PathGuardError):
+        open_log_handler_inside(tmp_path / "elsewhere.log", root=root, max_bytes=10, backups=1)

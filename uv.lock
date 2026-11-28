@@ -973,12 +973,14 @@ wheels = [
 
 [[package]]
 name = "minime"
-version = "0.0.1"
+version = "0.1.0"
 source = { editable = "." }
 dependencies = [
+    { name = "httpx2" },
     { name = "lxml" },
     { name = "markitdown", extra = ["docx", "outlook", "pdf", "pptx", "xls", "xlsx"] },
     { name = "mcp" },
+    { name = "olefile" },
     { name = "pydantic" },
     { name = "pyyaml" },
     { name = "watchdog" },
@@ -994,12 +996,14 @@ dev = [
 
 [package.metadata]
 requires-dist = [
+    { name = "httpx2", specifier = ">=2.16,<3" },
     { name = "lxml", specifier = "<6.2" },
-    { name = "markitdown", extras = ["pdf", "docx", "pptx", "xlsx", "xls", "outlook"] },
-    { name = "mcp" },
+    { name = "markitdown", extras = ["pdf", "docx", "pptx", "xlsx", "xls", "outlook"], specifier = ">=0.1.9,<0.2" },
+    { name = "mcp", specifier = ">=2.3,<3" },
+    { name = "olefile" },
     { name = "pydantic", specifier = ">=2" },
     { name = "pyyaml" },
-    { name = "watchdog" },
+    { name = "watchdog", specifier = ">=7,<8" },
 ]
 
 [package.metadata.requires-dev]

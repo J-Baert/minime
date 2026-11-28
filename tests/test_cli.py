@@ -212,3 +212,35 @@ def test_history_and_revert_commands_undo_an_agent_change(
     assert "agent/claude" in listed
     assert f"Reverted {change_id}" in capsys.readouterr().out
     assert not (root / "store" / "notes" / "plan.md").exists()
+
+
+def test_unexpected_error_prints_short_message_and_exits_70(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A bug must not dump a traceback on the user; -v shows it."""
+    _fake_home(tmp_path, monkeypatch)
+
+    def _boom(args: object) -> int:
+        raise RuntimeError("kaboom")
+
+    monkeypatch.setattr(cli, "_run_status", _boom)
+
+    code = cli.main(["status"])
+
+    assert code == cli.EXIT_INTERNAL
+    err = capsys.readouterr().err
+    assert "internal error: RuntimeError: kaboom" in err
+    assert "Traceback" not in err
+    with pytest.raises(RuntimeError, match=r"kaboom"):
+        cli.main(["-v", "status"])
+
+
+def test_doctor_command_exits_1_without_data_folder(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _fake_home(tmp_path, monkeypatch)
+
+    code = cli.main(["doctor", "--root", str(tmp_path / "nowhere")])
+
+    assert code == cli.EXIT_ERROR
+    assert "[FAIL] data folder" in capsys.readouterr().out

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import logging
+import logging.handlers
 import os
 import shutil
 from dataclasses import dataclass
@@ -185,6 +187,33 @@ def open_append_inside(path: Path, *, root: Path) -> TextIO:
     target = resolve_inside(path, root=root)
     target.parent.mkdir(parents=True, exist_ok=True)
     return target.open("a", encoding="utf-8")
+
+
+def open_log_handler_inside(
+    path: Path, *, root: Path, max_bytes: int, backups: int
+) -> logging.handlers.RotatingFileHandler:
+    """Open a size-rotated log file, after the path guard has approved it.
+
+    Rotation renames files next to the log (``minime.log.1``, ...), so it stays
+    inside the same folder.
+
+    Args:
+        path: The log file, absolute or relative to ``root``.
+        root: The folder the target must stay inside.
+        max_bytes: Size at which the file is rotated.
+        backups: Number of rotated files to keep.
+
+    Returns:
+        A logging handler the caller must close.
+
+    Raises:
+        PathGuardError: If the target resolves outside ``root``.
+    """
+    target = resolve_inside(path, root=root)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    return logging.handlers.RotatingFileHandler(
+        target, maxBytes=max_bytes, backupCount=backups, encoding="utf-8"
+    )
 
 
 def delete_inside(path: Path, *, root: Path) -> bool:

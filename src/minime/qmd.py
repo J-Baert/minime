@@ -413,7 +413,7 @@ class QmdDaemon:
         """
         layout = self._cli.layout
         self._stop_leftover()
-        if self.http.is_healthy() or not _is_port_free(self._port):
+        if self.http.is_healthy() or not is_port_free(self._port):
             message = (
                 f"Port {self._port} on 127.0.0.1 is already in use. Stop that process or set "
                 "server.qmd_port in config.yaml."
@@ -522,7 +522,7 @@ def find_free_port() -> int:
         return int(probe.getsockname()[1])
 
 
-def _is_port_free(port: int) -> bool:
+def is_port_free(port: int) -> bool:
     """Return whether nothing listens on ``127.0.0.1:<port>``.
 
     Args:

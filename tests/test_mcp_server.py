@@ -94,3 +94,20 @@ def test_note_tools_record_profile_and_revert(tmp_path: Path) -> None:
         ("agent", "claude"),
     ]
     assert not (service.layout.notes / "plan.md").exists()
+
+
+def test_unexpected_tool_error_is_logged_and_described_to_agent(
+    tmp_path: Path, monkeypatch: Any, caplog: Any
+) -> None:
+    service = build_service(tmp_path)
+
+    def _boom(**kwargs: Any) -> Any:
+        raise RuntimeError("disk on fire")
+
+    monkeypatch.setattr(service, "list_notes", _boom)
+
+    result = _run(service, "list_notes")
+
+    assert result.is_error is True
+    assert "unexpected error in list_notes (RuntimeError: disk on fire)" in result.content[0].text
+    assert "Tool list_notes failed unexpectedly" in caplog.text

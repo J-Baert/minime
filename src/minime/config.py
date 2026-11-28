@@ -6,7 +6,14 @@ from pathlib import Path
 from typing import Literal
 
 import yaml
-from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    ValidationError,
+    field_validator,
+    model_validator,
+)
 
 from minime.errors import ConfigError
 from minime.paths import DataLayout, write_text_inside
@@ -104,6 +111,24 @@ class SyncSettings(BaseModel):
     watch: bool = True
     nightly_at: str = Field(default="03:00", pattern=r"^([01][0-9]|2[0-3]):[0-5][0-9]$")
     debounce_s: float = Field(default=2.0, gt=0, le=60)
+
+    @field_validator("nightly_at", mode="before")
+    @classmethod
+    def check_nightly_at_is_time(cls, value: object) -> object:
+        """Accept a time YAML read as a number.
+
+        YAML 1.1 reads an unquoted ``13:30`` as the base-60 number 810, so a time
+        typed by hand without quotes arrives as minutes since midnight.
+
+        Args:
+            value: The raw value.
+
+        Returns:
+            ``HH:MM`` for such a number; anything else unchanged (the pattern checks it).
+        """
+        if isinstance(value, int) and not isinstance(value, bool) and 0 <= value < 24 * 60:
+            return f"{value // 60:02d}:{value % 60:02d}"
+        return value
 
 
 class SearchSettings(BaseModel):

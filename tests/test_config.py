@@ -90,3 +90,10 @@ def test_default_embed_model_is_embeddinggemma() -> None:
 def test_embed_model_must_be_hugging_face_gguf(uri: str) -> None:
     with pytest.raises(ValidationError, match=r"search\.embed_model|embed_model"):
         Config.model_validate({"search": {"embed_model": uri}})
+
+
+def test_nightly_at_typed_without_quotes_is_read_as_time(tmp_path: Path) -> None:
+    """YAML 1.1 reads an unquoted 13:30 as the base-60 number 810."""
+    config = load_config(_write(tmp_path, "sync:\n  nightly_at: 13:30\n"))
+
+    assert config.sync.nightly_at == "13:30"

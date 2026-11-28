@@ -2,7 +2,7 @@
 
 > Your personal knowledge layer: a local MCP server that serves **skills** and **knowledge** to AI agents. Agents can also maintain it.
 
-Status: draft, 27 Nov 2026; updated after the phase 0 spike (`docs/spikes/phase-0.md`) and phases 1–5 (28 Nov 2026). Background: `../2026-11-27_session-notes.md`.
+Status: draft, 27 Nov 2026; updated after the phase 0 spike (`docs/spikes/phase-0.md`) and phases 1–7 (28 Nov 2026). Version 0.1.0. Background: `../2026-11-27_session-notes.md`.
 
 ---
 
@@ -189,6 +189,16 @@ Phases 1–3 make an **MVP that is usable right away**: searchable files plus no
 - **Done-when check:** `tests/test_routine_run.py` drives `process-inbox` through an MCP client (list → get → add_note with sources → nothing left → `revert_many` → all back). Live with real qmd: 6 inbox documents (incl. a `.msg`) became 6 notes, search over the notes worked cross-language, and one `revert_many` undid the run.
 - **Also fixed:** `render_skill_md` wrote the tag list twice as the same object, so YAML dumped anchors (`&id001`/`*id001`) into every tagged `SKILL.md`.
 - `service.py` split: skill tools moved to `SkillDesk` (`service.skills`), search types to `search.py`, the ingest summary to the pipeline.
+
+**Phase 7 as built** *(28 Nov 2026, version 0.1.0)*:
+- **README** written for a colleague installing from scratch: prerequisites, install (`uv tool install`), init, models, serve, connecting Claude Code (`claude mcp add --scope user …`) and Claude Desktop, routines, config and CLI reference, run at login, troubleshooting, update, uninstall. `docs/clients.md` holds the client details.
+- **Verified by doing it:** a scratch `uv tool install` of the repo, then `init`, `setup-models`, `doctor`, and `serve` under the bare environment a LaunchAgent gets (`HOME` + the README's `PATH`): sources were mirrored and searched, the Claude Desktop bridge answered with a bare `PATH`, and the README's plist passes `plutil -lint`.
+- **Run at login is a README recipe, not a command:** writing `~/Library/LaunchAgents` would break principle 2 (no writes outside the data folder), so the user creates the plist.
+- **`minime doctor`:** checks git, qmd (and warns outside the tested 2.9.x), the data folder, cloud sync, the index, the models, whether `serve` runs, and external services; every problem comes with the command that fixes it. Exit 1 only when something blocks minime.
+- **Logging:** `serve` also logs to `state/logs/minime.log` (1 MB, three rotations), through a guarded helper in `minime.paths`.
+- **Error handling:** an unexpected exception in a tool is logged with its traceback and reaches the agent as a plain sentence; in the CLI it prints one line and exits 70 (`-v` shows the traceback); Ctrl-C exits 130. `serve` checks its own port before starting anything (before, it started qmd and logged "serving" before failing).
+- **Fixes found while hardening:** the Claude Desktop bridge did not pass on minime's instructions or version, so Desktop agents never learned about routines; `sync.nightly_at: 13:30` typed without quotes was read by YAML as the number 810 and rejected.
+- **Dependencies:** `uv tool install` ignores `uv.lock`, so `pyproject.toml` now caps the libraries whose APIs minime calls (`mcp<3`, `markitdown<0.2`, `httpx2<3`, `watchdog<8`) and declares `httpx2` and `olefile`, which minime imports directly.
 
 **`minime setup-models` (phase 2)** *(added after phase 0, spike §2.5)*: it runs `qmd pull` itself, with progress and a stall timeout. On corporate networks, HTTPS often goes through a TLS-inspecting proxy whose root CA Node does not trust. `qmd pull` then **hangs forever without an error**. On a stall or a certificate error, `setup-models` explains this. With the user's OK, it exports that inspection root from the macOS System keychain to `state/` and retries with `NODE_EXTRA_CA_CERTS`. That adds one CA; it never disables TLS verification. The download is logged as an external call.
 

@@ -13,6 +13,7 @@ from pathlib import Path
 
 from minime.cloud import detect_cloud_sync, read_icloud_synced_folders
 from minime.config import Config, load_config, write_config
+from minime.doctor import has_failures, run_checks
 from minime.errors import ConfigError, MinimeError, ModelDownloadError, QmdError
 from minime.gitstore import GitStore
 from minime.ingest.pipeline import IngestReport, SourceReport, forget_source, run_ingest
@@ -31,6 +32,9 @@ from minime.sources import add_source, build_source, remove_source
 EXIT_OK = 0
 EXIT_ERROR = 1
 EXIT_ABORTED = 2
+EXIT_INTERNAL = 70
+"""``EX_SOFTWARE`` from sysexits.h: an internal error (a bug)."""
+EXIT_INTERRUPTED = 130
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -57,6 +61,18 @@ def main(argv: Sequence[str] | None = None) -> int:
     except MinimeError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return EXIT_ERROR
+    except KeyboardInterrupt:
+        print("Interrupted.", file=sys.stderr)
+        return EXIT_INTERRUPTED
+    except Exception as exc:  # shell boundary: a bug, not a user error
+        if args.verbose:
+            raise
+        print(
+            f"internal error: {type(exc).__name__}: {exc}\n"
+            "This is a bug in minime. Run the command again with -v for the full traceback.",
+            file=sys.stderr,
+        )
+        return EXIT_INTERNAL
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -160,6 +176,15 @@ def _add_service_commands(
 
     status = commands.add_parser("status", parents=[root_option], help="show minime's status")
     status.set_defaults(handler=_run_status)
+
+    doctor = commands.add_parser(
+        "doctor",
+        parents=[root_option],
+        help="check that everything minime needs is in place",
+        description="Check git, qmd, the data folder, the search models and the daemon, "
+        "and say how to fix what is missing. Exits with 1 if something blocks minime.",
+    )
+    doctor.set_defaults(handler=_run_doctor)
 
     search = commands.add_parser("search", parents=[root_option], help="search from the shell")
     search.add_argument("query", help="what to look for")
@@ -527,6 +552,24 @@ def _run_status(args: argparse.Namespace) -> int:
     )
     print(json.dumps(service.status(), indent=2, ensure_ascii=False))
     return EXIT_OK
+
+
+def _run_doctor(args: argparse.Namespace) -> int:
+    """Handle ``minime doctor``.
+
+    Args:
+        args: Parsed arguments with ``root``.
+
+    Returns:
+        ``EXIT_ERROR`` if a check failed, else ``EXIT_OK``.
+    """
+    checks = run_checks(args.root.expanduser(), home=Path.home().resolve())
+    marks = {"ok": "ok  ", "warn": "warn", "fail": "FAIL"}
+    for check in checks:
+        print(f"[{marks[check.level]}] {check.name}: {check.detail}")
+        if check.fix:
+            print(f"       -> {check.fix}")
+    return EXIT_ERROR if has_failures(checks) else EXIT_OK
 
 
 def _run_search(args: argparse.Namespace) -> int:

@@ -18,14 +18,19 @@ from minime.config import load_config
 from minime.errors import ConfigError
 from minime.jobs import JobRunner
 from minime.mcp_server import build_http_app
-from minime.paths import build_layout
-from minime.qmd import QmdCli, QmdDaemon
+from minime.paths import DataLayout, build_layout, open_log_handler_inside
+from minime.qmd import QmdCli, QmdDaemon, is_port_free
 from minime.service import Minime
 from minime.sync import SyncManager
 
 logger = logging.getLogger(__name__)
 
 SUPERVISE_INTERVAL_S = 15.0
+LOG_FILE = Path("logs") / "minime.log"
+"""Below ``state/``; rotated at 1 MB, three old files kept."""
+_LOG_MAX_BYTES = 1_000_000
+_LOG_BACKUPS = 3
+_LOG_FORMAT = "%(asctime)s %(levelname)s %(name)s: %(message)s"
 
 
 def run_serve(root: Path) -> None:
@@ -38,6 +43,13 @@ def run_serve(root: Path) -> None:
     if not layout.config_file.is_file():
         raise ConfigError(f"No minime data folder at {str(layout.root)!r}; run `minime init`.")
     config = load_config(layout.config_file)
+    if not is_port_free(config.server.port):
+        message = (
+            f"Port {config.server.port} on 127.0.0.1 is already in use (is another `minime serve` "
+            "running?). Stop that process, or set server.port in config.yaml."
+        )
+        raise ConfigError(message)
+    log_handler = _attach_log_file(layout)
     jobs = JobRunner()
     qmd = QmdCli(layout)
     qmd.ensure_collections()
@@ -79,6 +91,8 @@ def run_serve(root: Path) -> None:
         sync.stop()
         jobs.stop()
         daemon.stop()
+        logging.getLogger().removeHandler(log_handler)
+        log_handler.close()
 
 
 def _supervise(daemon: QmdDaemon, stop: threading.Event) -> None:
@@ -106,3 +120,21 @@ def _exit_on_sigterm(signum: int, frame: object) -> None:
         SystemExit: Always, with exit code 0.
     """
     raise SystemExit(0)
+
+
+def _attach_log_file(layout: DataLayout) -> logging.Handler:
+    """Also write minime's log to ``state/logs/minime.log``, so a background serve can be debugged.
+
+    Args:
+        layout: The data folder.
+
+    Returns:
+        The handler, attached to the root logger.
+    """
+    handler = open_log_handler_inside(
+        layout.state / LOG_FILE, root=layout.state, max_bytes=_LOG_MAX_BYTES, backups=_LOG_BACKUPS
+    )
+    handler.setFormatter(logging.Formatter(_LOG_FORMAT))
+    handler.setLevel(logging.INFO)
+    logging.getLogger().addHandler(handler)
+    return handler

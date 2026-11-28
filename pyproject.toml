@@ -1,21 +1,27 @@
 [project]
 name = "minime"
-version = "0.0.1"
+version = "0.1.0"
 description = "Personal knowledge layer: a local MCP server that serves skills and knowledge to AI agents."
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
-    "mcp",
+    # Upper bounds on the libraries whose APIs minime calls directly: `uv tool install`
+    # does not read uv.lock, so these keep a fresh install on a tested major version.
+    "mcp>=2.3,<3",
     # Local-only converters. The `all` extra is avoided on purpose: it pulls in the Azure,
     # speech-recognition and YouTube clients that call external services.
-    "markitdown[pdf,docx,pptx,xlsx,xls,outlook]",
+    "markitdown[pdf,docx,pptx,xlsx,xls,outlook]>=0.1.9,<0.2",
     # lxml 6.2 drops namespace prefixes in BeautifulSoup's "xml" parser, which breaks
     # markitdown's docx pre-processing for every .docx (see docs/spikes/phase-0.md).
     # Guarded by tests/test_dependencies.py; lift the pin once that test passes on 6.2+.
     "lxml<6.2",
+    # Imported directly (stdio shim; .msg reader), so declared even though mcp and
+    # markitdown[outlook] already pull them in.
+    "httpx2>=2.16,<3",
+    "olefile",
     "pydantic>=2",
     "pyyaml",
-    "watchdog",
+    "watchdog>=7,<8",
 ]
 
 [project.scripts]
