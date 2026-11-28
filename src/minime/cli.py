@@ -168,6 +168,20 @@ def _add_service_commands(
     search.add_argument("-n", "--limit", type=int, default=10, help="maximum results")
     search.set_defaults(handler=_run_search)
 
+    history = commands.add_parser(
+        "history", parents=[root_option], help="list changes to notes and skills"
+    )
+    history.add_argument("path", nargs="?", help="only changes to this path, e.g. notes/a.md")
+    history.add_argument("-n", "--limit", type=int, default=20, help="maximum changes")
+    history.set_defaults(handler=_run_history)
+
+    revert = commands.add_parser(
+        "revert", parents=[root_option], help="undo one change by its change id"
+    )
+    revert.add_argument("change_id", help="change id from `minime history`")
+    revert.add_argument("--reason", default="", help="why the change is undone")
+    revert.set_defaults(handler=_run_revert)
+
 
 def _add_source_commands(
     commands: argparse._SubParsersAction[argparse.ArgumentParser],
@@ -568,3 +582,41 @@ def _ask_yes(question: str) -> bool:
     if not sys.stdin.isatty():
         return False
     return input(f"{question} [y/N] ").strip().lower() in {"y", "yes"}
+
+
+def _run_history(args: argparse.Namespace) -> int:
+    """Handle ``minime history``.
+
+    Args:
+        args: Parsed arguments with ``root``, ``path`` and ``limit``.
+
+    Returns:
+        The exit code.
+    """
+    layout, _ = _open_data_folder(args.root)
+    service = Minime(layout, jobs=JobRunner(inline=True))
+    changes = service.history(path=args.path, limit=args.limit)
+    if not changes:
+        print("No changes yet.")
+    for change in changes:
+        who = change["author"] + (f"/{change['profile']}" if change["profile"] else "")
+        print(f"{change['change_id']}  {change['time']}  {who:14}  {change['summary']}")
+        if change["reason"]:
+            print(f"    {change['reason'].splitlines()[0]}")
+    return EXIT_OK
+
+
+def _run_revert(args: argparse.Namespace) -> int:
+    """Handle ``minime revert``.
+
+    Args:
+        args: Parsed arguments with ``root``, ``change_id`` and ``reason``.
+
+    Returns:
+        The exit code.
+    """
+    layout, _ = _open_data_folder(args.root)
+    service = Minime(layout, jobs=JobRunner(inline=True))
+    change = service.revert(args.change_id, reason=args.reason, profile="cli")
+    print(f"Reverted {args.change_id} as {change['change_id']}: {change['summary']}")
+    return EXIT_OK

@@ -144,6 +144,15 @@ Phases 1–3 make an **MVP that is usable right away**: searchable files plus no
 - **`setup-models` and TLS inspection:** instead of exporting one named root, minime exports all certificates of the macOS System keychain (the roots the Mac already trusts) to `state/system-ca.pem`, only with the user's OK, and reuses that file on later runs. A pull that shows no output for 90 s is stopped.
 - Client setup: `docs/clients.md`.
 
+**Phase 3 as built** *(28 Nov 2026)*:
+- **Commit format:** subject (`add_note: <title>`, `edit_note: <id>`, ...), the agent's reason as body, and git trailers `Change-Id: c-<12 hex>`, `Minime-Author: agent|user`, `Minime-Profile: <profile>`, and `Minime-Reverts: <change_id>` on reverts. Plain `git log` in `store/` stays readable.
+- **Hand edits** made in Finder or an editor are committed first, as their own `user` change, before any agent change. So an agent commit never swallows them, and each can be reverted separately.
+- **Every agent write needs a reason.** A change that alters nothing is refused ("Nothing changed"). If a write fails halfway, its partial writes are discarded.
+- **Revert** creates a new commit (so it can be reverted). If later changes touched the same lines, the revert is refused and the store is left as it was.
+- **git hardening:** the store's git runs with hooks disabled, signing off and a fixed identity, so a global git setup can neither block nor run code on minime's commits (tested with a hostile global config).
+- **Notes:** `store/notes/<id>.md`, flat. The id is derived from the title (lower case, digits, `-`) and never changes; edits keep it. Front-matter: `id`, `title`, `tags`, `created`, `updated`, and `qmd.metadata.kind: note` (+ `tags` when present). Hand-written notes without front-matter are read too.
+- **Tools:** `add_note`, `edit_note` (omitted fields stay), `delete_note`, `history(path?)`, `revert(change_id)`. CLI: `minime history [path]`, `minime revert <change_id>`, so the user can undo agent changes without an agent.
+
 **`minime setup-models` (phase 2)** *(added after phase 0, spike §2.5)*: it runs `qmd pull` itself, with progress and a stall timeout. On corporate networks, HTTPS often goes through a TLS-inspecting proxy whose root CA Node does not trust. `qmd pull` then **hangs forever without an error**. On a stall or a certificate error, `setup-models` explains this. With the user's OK, it exports that inspection root from the macOS System keychain to `state/` and retries with `NODE_EXTRA_CA_CERTS`. That adds one CA; it never disables TLS verification. The download is logged as an external call.
 
 ## 7. Out of scope for v1

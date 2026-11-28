@@ -5,7 +5,14 @@ from pathlib import Path
 import pytest
 
 from helpers import FakeSearch, build_service
-from minime.errors import ConfigError, QmdError, SourceError
+from minime.errors import (
+    ConfigError,
+    DocumentNotFoundError,
+    InvalidReferenceError,
+    PathGuardError,
+    QmdError,
+    SourceError,
+)
 from minime.jobs import JobRunner
 from minime.paths import build_layout
 from minime.service import Minime
@@ -129,3 +136,63 @@ def test_status_reports_sources_search_and_external_services(tmp_path: Path) -> 
         "calls_logged": 0,
         "log": str(service.layout.external_calls_log),
     }
+
+
+# --- notes and versioning (phase 3) -------------------------------------------
+
+
+def test_note_lifecycle_add_edit_delete_revert(tmp_path: Path) -> None:
+    service = build_service(tmp_path)
+
+    added = service.add_note(
+        "Kick-off ACME", "Decisions.", tags=["acme"], reason="meeting", profile="claude"
+    )
+    edited = service.edit_note(
+        added["id"], content="Decisions, revised.", reason="fix", profile="claude"
+    )
+    deleted = service.delete_note(added["uri"], reason="obsolete", profile="claude")
+    service.revert(deleted["change_id"], reason="still needed", profile="claude")
+
+    note = service.get("qmd://notes/kick-off-acme.md").content
+    assert added["uri"] == "qmd://notes/kick-off-acme.md"
+    assert "Decisions, revised." in note
+    assert [c["summary"] for c in service.history()] == [
+        "revert: delete_note: kick-off-acme",
+        "delete_note: kick-off-acme",
+        "edit_note: kick-off-acme",
+        "add_note: Kick-off ACME",
+    ]
+    assert {c["change_id"] for c in service.history()} >= {added["change_id"], edited["change_id"]}
+
+
+def test_edit_unknown_note_raises_and_commits_nothing(tmp_path: Path) -> None:
+    service = build_service(tmp_path)
+
+    with pytest.raises(DocumentNotFoundError, match=r"No note with id 'nope'"):
+        service.edit_note("nope", content="x", reason="r", profile="claude")
+    assert service.history() == []
+
+
+def test_note_writes_cannot_leave_the_notes_folder(tmp_path: Path) -> None:
+    service = build_service(tmp_path)
+
+    with pytest.raises(InvalidReferenceError):
+        service.edit_note("../../config", content="x", reason="r", profile="claude")
+    with pytest.raises(InvalidReferenceError):
+        service.delete_note("qmd://mirror/docs/a.txt.md", reason="r", profile="claude")
+    added = service.add_note("../../etc/passwd", "x", reason="r", profile="claude")
+
+    assert added["id"] == "etc-passwd"
+    assert (service.layout.notes / "etc-passwd.md").is_file()
+
+
+def test_notes_folder_symlinked_outside_is_refused(tmp_path: Path) -> None:
+    service = build_service(tmp_path)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    service.layout.notes.rmdir()
+    service.layout.notes.symlink_to(outside)
+
+    with pytest.raises(PathGuardError, match=r"outside the data folder"):
+        service.add_note("Plan", "x", reason="r", profile="claude")
+    assert list(outside.iterdir()) == []

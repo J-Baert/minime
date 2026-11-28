@@ -56,3 +56,19 @@ class ModelDownloadError(MinimeError):
         """
         super().__init__(message)
         self.is_certificate_problem = is_certificate_problem
+
+
+class StoreError(MinimeError):
+    """The git store is missing, or a git command in it failed."""
+
+
+class NoChangeError(StoreError):
+    """A requested change would leave the store exactly as it is."""
+
+
+class ChangeNotFoundError(StoreError, LookupError):
+    """No commit in the store carries the given change id."""
+
+
+class RevertConflictError(StoreError):
+    """A change cannot be reverted because later changes touched the same content."""

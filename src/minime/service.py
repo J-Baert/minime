@@ -11,18 +11,28 @@ import logging
 import threading
 from collections.abc import Callable, Sequence
 from dataclasses import asdict, dataclass
-from datetime import datetime
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Protocol
 
 from minime.config import Config, load_config, write_config
-from minime.errors import ConfigError, MinimeError, QmdError
+from minime.errors import ConfigError, DocumentNotFoundError, MinimeError, QmdError
+from minime.gitstore import Change, GitStore
 from minime.ingest.convert import Converter
 from minime.ingest.manifest import load_manifest
 from minime.ingest.pipeline import IngestReport, forget_source, run_ingest
 from minime.jobs import JobRunner
 from minime.models import ModelStatus, are_models_ready, check_models, find_model_cache_dir
-from minime.paths import DataLayout, build_layout
+from minime.notes import (
+    NOTE_SUFFIX,
+    Note,
+    build_note,
+    edit_note,
+    parse_note,
+    parse_note_id,
+    render_note,
+)
+from minime.paths import DataLayout, build_layout, delete_inside, write_text_inside
 from minime.qmd import QmdCli, read_index_config
 from minime.search import (
     Document,
@@ -113,6 +123,7 @@ class Minime:
         self._model_cache_dir = model_cache_dir or find_model_cache_dir()
         self._clock = clock
         self._config_lock = threading.Lock()
+        self.store = GitStore(layout)
 
     @classmethod
     def open(cls, root: Path, *, jobs: JobRunner, **kwargs: Any) -> Minime:
@@ -321,6 +332,170 @@ class Minime:
         self.schedule_reindex()
         return {"removed": name, "originals_touched": False}
 
+    # --- notes and versioning ---------------------------------------------------
+
+    def add_note(
+        self, title: str, content: str, *, tags: Sequence[str] = (), reason: str, profile: str
+    ) -> dict[str, Any]:
+        """Create a note in ``store/notes/`` as one versioned change.
+
+        Args:
+            title: The note's title; its id is derived from it.
+            content: Markdown body.
+            tags: Optional tags.
+            reason: Why the note is added (kept in history).
+            profile: Client profile making the change.
+
+        Returns:
+            The change id, note id and uri.
+        """
+        with self.store.change(
+            summary=f"add_note: {title}", reason=reason, profile=profile
+        ) as done:
+            note = build_note(
+                title, content, tags=tags, taken_ids=self._note_ids(), now=self._now()
+            )
+            self._write_note_file(note.id, render_note(note))
+        return self._after_change(done[0], note_id=note.id)
+
+    def edit_note(
+        self,
+        note: str,
+        *,
+        content: str | None = None,
+        title: str | None = None,
+        tags: Sequence[str] | None = None,
+        reason: str,
+        profile: str,
+    ) -> dict[str, Any]:
+        """Change a note's content, title or tags as one versioned change.
+
+        Args:
+            note: Note id or uri.
+            content: New markdown body, or ``None`` to keep it.
+            title: New title, or ``None`` to keep it (the id stays the same).
+            tags: New tags, or ``None`` to keep them.
+            reason: Why the note is changed.
+            profile: Client profile making the change.
+
+        Returns:
+            The change id, note id and uri.
+        """
+        note_id = parse_note_id(note)
+        with self.store.change(
+            summary=f"edit_note: {note_id}", reason=reason, profile=profile
+        ) as done:
+            current = self._read_note(note_id)
+            updated = edit_note(current, body=content, title=title, tags=tags, now=self._now())
+            self._write_note_file(note_id, render_note(updated))
+        return self._after_change(done[0], note_id=note_id)
+
+    def delete_note(self, note: str, *, reason: str, profile: str) -> dict[str, Any]:
+        """Delete a note as one versioned change (``revert`` brings it back).
+
+        Args:
+            note: Note id or uri.
+            reason: Why the note is deleted.
+            profile: Client profile making the change.
+
+        Returns:
+            The change id and the deleted note id.
+        """
+        note_id = parse_note_id(note)
+        with self.store.change(
+            summary=f"delete_note: {note_id}", reason=reason, profile=profile
+        ) as done:
+            self._read_note(note_id)
+            delete_inside(self.layout.notes / f"{note_id}{NOTE_SUFFIX}", root=self.layout.notes)
+        return self._after_change(done[0], note_id=note_id)
+
+    def history(self, *, path: str | None = None, limit: int = 20) -> list[dict[str, Any]]:
+        """List versioned changes to notes and skills, newest first.
+
+        Args:
+            path: Only changes to this path (relative to ``store/``, e.g. ``notes/plan.md``)
+                or uri.
+            limit: Maximum number of changes.
+
+        Returns:
+            The changes.
+        """
+        return [
+            asdict(change) for change in self.store.history(path=_store_path(path), limit=limit)
+        ]
+
+    def revert(self, change_id: str, *, reason: str = "", profile: str) -> dict[str, Any]:
+        """Undo one change with a new change, which can itself be reverted.
+
+        Args:
+            change_id: The change to undo, from ``history``.
+            reason: Why it is undone.
+            profile: Client profile asking.
+
+        Returns:
+            The new change.
+        """
+        change = self.store.revert(change_id, reason=reason, profile=profile)
+        self.schedule_reindex()
+        return asdict(change)
+
+    def _note_ids(self) -> set[str]:
+        """Return the ids of the notes on disk.
+
+        Returns:
+            Note ids.
+        """
+        return {path.stem for path in self.layout.notes.glob(f"*{NOTE_SUFFIX}")}
+
+    def _read_note(self, note_id: str) -> Note:
+        """Read and parse one note.
+
+        Args:
+            note_id: A valid note id.
+
+        Returns:
+            The parsed note.
+
+        Raises:
+            DocumentNotFoundError: If the note does not exist.
+        """
+        path = self.layout.notes / f"{note_id}{NOTE_SUFFIX}"
+        if not path.is_file():
+            raise DocumentNotFoundError(f"No note with id {note_id!r}.")
+        return parse_note(note_id, path.read_text(encoding="utf-8"), fallback_time=self._now())
+
+    def _write_note_file(self, note_id: str, text: str) -> None:
+        """Write a note file through the path guard (confined to ``store/notes/``).
+
+        Args:
+            note_id: A valid note id.
+            text: Rendered note.
+        """
+        write_text_inside(
+            self.layout.notes / f"{note_id}{NOTE_SUFFIX}", text, root=self.layout.notes
+        )
+
+    def _after_change(self, change: Change, *, note_id: str) -> dict[str, Any]:
+        """Queue a reindex and describe a note change for the caller.
+
+        Args:
+            change: The committed change.
+            note_id: The note concerned.
+
+        Returns:
+            The change id, note id and uri.
+        """
+        self.schedule_reindex()
+        return {"change_id": change.change_id, "id": note_id, "uri": f"qmd://notes/{note_id}.md"}
+
+    def _now(self) -> datetime:
+        """Return the current aware time.
+
+        Returns:
+            Now, from the injected clock or UTC.
+        """
+        return self._clock() if self._clock else datetime.now(UTC)
+
     # --- jobs -------------------------------------------------------------------
 
     def schedule_ingest(self, source: str | None = None, *, force: bool = False) -> dict[str, Any]:
@@ -388,6 +563,20 @@ class Minime:
             return "index: updated (keyword only; models missing)"
         self._qmd.embed()
         return "index: updated and embedded"
+
+
+def _store_path(reference: str | None) -> str | None:
+    """Turn a uri like ``qmd://notes/a.md`` into a store path like ``notes/a.md``.
+
+    Args:
+        reference: A uri, a store path, or ``None``.
+
+    Returns:
+        The store-relative path, or ``None``.
+    """
+    if not reference:
+        return None
+    return reference.removeprefix("qmd://")
 
 
 def summarise_ingest(report: IngestReport) -> str:

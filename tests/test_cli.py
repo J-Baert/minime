@@ -13,6 +13,8 @@ from pathlib import Path
 import pytest
 
 from minime import cli
+from minime.jobs import JobRunner
+from minime.service import Minime
 
 
 def _fake_home(
@@ -192,3 +194,21 @@ def test_ingest_with_unsupported_external_service_exits_with_error(
     assert code == cli.EXIT_ERROR
     assert "external_services.llm_image_description is on" in capsys.readouterr().err
     assert not (root / "mirror" / "Mijn-Docs").exists()
+
+
+def test_history_and_revert_commands_undo_an_agent_change(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    root = _initialised_root(tmp_path, monkeypatch)
+    service = Minime.open(root, jobs=JobRunner(inline=True))
+    change_id = service.add_note("Plan", "x", reason="test", profile="claude")["change_id"]
+    capsys.readouterr()
+
+    assert cli.main(["history", "--root", str(root)]) == cli.EXIT_OK
+    listed = capsys.readouterr().out
+    assert cli.main(["revert", change_id, "--root", str(root), "--reason", "undo"]) == cli.EXIT_OK
+
+    assert f"{change_id}" in listed
+    assert "agent/claude" in listed
+    assert f"Reverted {change_id}" in capsys.readouterr().out
+    assert not (root / "store" / "notes" / "plan.md").exists()

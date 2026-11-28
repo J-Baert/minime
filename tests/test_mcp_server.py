@@ -74,3 +74,19 @@ def test_http_app_mounts_one_endpoint_per_profile_plus_health(tmp_path: Path) ->
     paths = {route.path for route in app.routes if isinstance(route, Route)}
 
     assert paths == {"/health", "/mcp/claude", "/mcp/copilot"}
+
+
+def test_note_tools_record_profile_and_revert(tmp_path: Path) -> None:
+    service = build_service(tmp_path)
+
+    added = _run(service, "add_note", {"title": "Plan", "content": "x", "reason": "test"})
+    change_id = added.structured_content["change_id"]
+    reverted = _run(service, "revert", {"change_id": change_id, "reason": "undo"})
+    history = _run(service, "history", {}).structured_content["changes"]
+
+    assert reverted.structured_content["reverts"] == change_id
+    assert [(c["author"], c["profile"]) for c in history] == [
+        ("agent", "claude"),
+        ("agent", "claude"),
+    ]
+    assert not (service.layout.notes / "plan.md").exists()

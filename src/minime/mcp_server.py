@@ -36,6 +36,9 @@ notes ('notes') and skills ('skills'). Use mode 'hybrid' by default, 'keyword' f
 names or codes. Then call get with a result's uri to read the whole document.
 - Sources: when the user asks to index a folder, call add_source with its path. minime \
 only ever reads source folders; it never changes, moves or deletes the user's files.
+- Notes: add_note / edit_note / delete_note write knowledge notes. Always give a short \
+reason. Every write returns a change_id; history lists changes and revert(change_id) undoes \
+one (a revert can be reverted too).
 - status shows what is indexed, running jobs, and which external services are switched on.
 """
 
@@ -55,6 +58,7 @@ def build_mcp_server(service: Minime, *, profile: str) -> MCPServer:
     )
     _register_knowledge_tools(server, service)
     _register_source_tools(server, service)
+    _register_note_tools(server, service, profile=profile)
     return server
 
 
@@ -236,6 +240,96 @@ def _register_source_tools(server: MCPServer, service: Minime) -> None:
             The sources.
         """
         return {"sources": service.list_sources()}
+
+
+def _register_note_tools(server: MCPServer, service: Minime, *, profile: str) -> None:
+    """Register ``add_note``, ``edit_note``, ``delete_note``, ``history`` and ``revert``.
+
+    Args:
+        server: The MCP server.
+        service: The minime front door.
+        profile: Client profile, recorded with every change.
+    """
+
+    @_tool(server)
+    def add_note(
+        title: str, content: str, reason: str, tags: list[str] | None = None
+    ) -> dict[str, Any]:
+        """Create a knowledge note. Takes effect immediately and can be reverted.
+
+        Args:
+            title: Short title; the note id is derived from it.
+            content: The note in markdown.
+            reason: Why you add it (shown in history).
+            tags: Optional tags, e.g. ['acme', 'meeting'].
+
+        Returns:
+            change_id, note id and uri.
+        """
+        return service.add_note(title, content, tags=tags or (), reason=reason, profile=profile)
+
+    @_tool(server)
+    def edit_note(
+        id: str,
+        reason: str,
+        content: str | None = None,
+        title: str | None = None,
+        tags: list[str] | None = None,
+    ) -> dict[str, Any]:
+        """Change a note. Omitted fields stay as they are. Can be reverted.
+
+        Args:
+            id: Note id or uri (e.g. 'kick-off-acme' or 'qmd://notes/kick-off-acme.md').
+            reason: Why you change it.
+            content: New markdown content (replaces the whole body).
+            title: New title (the id does not change).
+            tags: New tags (replace the old ones).
+
+        Returns:
+            change_id, note id and uri.
+        """
+        return service.edit_note(
+            id, content=content, title=title, tags=tags, reason=reason, profile=profile
+        )
+
+    @_tool(server)
+    def delete_note(id: str, reason: str) -> dict[str, Any]:
+        """Delete a note. revert(change_id) brings it back.
+
+        Args:
+            id: Note id or uri.
+            reason: Why you delete it.
+
+        Returns:
+            change_id and note id.
+        """
+        return service.delete_note(id, reason=reason, profile=profile)
+
+    @_tool(server)
+    def history(path: str | None = None, limit: int = 20) -> dict[str, Any]:
+        """List changes to notes and skills, newest first.
+
+        Args:
+            path: Optional: only changes to this note or skill (uri or 'notes/<id>.md').
+            limit: Maximum number of changes.
+
+        Returns:
+            Changes with change_id, author (agent/user), time, summary and reason.
+        """
+        return {"changes": service.history(path=path, limit=limit)}
+
+    @_tool(server)
+    def revert(change_id: str, reason: str = "") -> dict[str, Any]:
+        """Undo one change (from history) with a new change that can itself be reverted.
+
+        Args:
+            change_id: The change to undo.
+            reason: Why you undo it.
+
+        Returns:
+            The new change.
+        """
+        return service.revert(change_id, reason=reason, profile=profile)
 
 
 def _tool(server: MCPServer) -> Callable[[_ToolFn], _ToolFn]:
