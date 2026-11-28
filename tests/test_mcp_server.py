@@ -1,0 +1,76 @@
+"""MCP tool tests through an in-process client (the SDK's test transport)."""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Any
+
+import anyio
+from mcp import Client
+from starlette.routing import Route
+
+from helpers import build_service
+from minime.mcp_server import build_http_app, build_mcp_server
+from minime.service import Minime
+
+
+async def _call(service: Minime, tool: str, arguments: dict[str, Any]) -> Any:
+    async with Client(build_mcp_server(service, profile="claude")) as client:
+        return await client.call_tool(tool, arguments)
+
+
+def _run(service: Minime, tool: str, arguments: dict[str, Any] | None = None) -> Any:
+    return anyio.run(_call, service, tool, arguments or {})
+
+
+def test_server_lists_phase_two_tools(tmp_path: Path) -> None:
+    async def names() -> list[str]:
+        async with Client(build_mcp_server(build_service(tmp_path), profile="claude")) as client:
+            return [tool.name for tool in (await client.list_tools()).tools]
+
+    assert set(anyio.run(names)) >= {
+        "search",
+        "get",
+        "multi_get",
+        "status",
+        "ingest",
+        "reindex",
+        "add_source",
+        "remove_source",
+        "list_sources",
+    }
+
+
+def test_search_tool_returns_structured_hits(tmp_path: Path) -> None:
+    result = _run(build_service(tmp_path), "search", {"query": "plan", "limit": 2})
+
+    assert result.is_error is False
+    assert result.structured_content["mode"] == "hybrid"
+    assert result.structured_content["results"][0]["uri"] == "qmd://notes/plan.md"
+
+
+def test_tool_error_reaches_agent_with_minime_message(tmp_path: Path) -> None:
+    result = _run(build_service(tmp_path), "get", {"uri": "qmd://notes/../../config.yaml"})
+
+    assert result.is_error is True
+    assert "has an invalid path '../../config.yaml'" in result.content[0].text
+
+
+def test_add_source_tool_indexes_folder(tmp_path: Path) -> None:
+    service = build_service(tmp_path)
+    folder = tmp_path / "docs"
+    folder.mkdir()
+    (folder / "a.txt").write_text("Alpha", encoding="utf-8")
+
+    result = _run(service, "add_source", {"folder": str(folder)})
+
+    assert result.structured_content["name"] == "docs"
+    assert (service.layout.mirror / "docs" / "a.txt.md").is_file()
+
+
+def test_http_app_mounts_one_endpoint_per_profile_plus_health(tmp_path: Path) -> None:
+    app = build_http_app(build_service(tmp_path), profiles=["claude", "copilot"])
+
+    paths = {route.path for route in app.routes if isinstance(route, Route)}
+
+    assert paths == {"/health", "/mcp/claude", "/mcp/copilot"}

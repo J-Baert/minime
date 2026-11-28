@@ -6,6 +6,7 @@ import os
 import shutil
 from dataclasses import dataclass
 from pathlib import Path
+from typing import TextIO
 
 from minime.errors import PathGuardError
 
@@ -13,6 +14,8 @@ DEFAULT_ROOT = Path("~/minime")
 CONFIG_FILENAME = "config.yaml"
 MANIFEST_FILENAME = "manifest.json"
 EXTERNAL_CALLS_FILENAME = "external-calls.log"
+COLLECTION_NAMES = ("mirror", "notes", "skills")
+"""Search collections; each maps to one folder of the data layout."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -49,6 +52,15 @@ class DataLayout:
             The directories in creation order.
         """
         return (self.root, self.mirror, self.store, self.notes, self.skills, self.state)
+
+    @property
+    def collections(self) -> dict[str, Path]:
+        """Return the folder behind each search collection.
+
+        Returns:
+            Mapping of collection name (``mirror``, ``notes``, ``skills``) to folder.
+        """
+        return {"mirror": self.mirror, "notes": self.notes, "skills": self.skills}
 
 
 def build_layout(root: Path) -> DataLayout:
@@ -153,6 +165,26 @@ def append_text_inside(path: Path, text: str, *, root: Path) -> Path:
     with target.open("a", encoding="utf-8") as handle:
         handle.write(text)
     return target
+
+
+def open_append_inside(path: Path, *, root: Path) -> TextIO:
+    """Open a file for appending, after the path guard has approved it.
+
+    Used for long-lived log files handed to child processes.
+
+    Args:
+        path: The file to open, absolute or relative to ``root``.
+        root: The folder the target must stay inside.
+
+    Returns:
+        A text handle the caller must close.
+
+    Raises:
+        PathGuardError: If the target resolves outside ``root``.
+    """
+    target = resolve_inside(path, root=root)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    return target.open("a", encoding="utf-8")
 
 
 def delete_inside(path: Path, *, root: Path) -> bool:

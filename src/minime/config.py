@@ -12,6 +12,7 @@ from minime.errors import ConfigError
 from minime.paths import DataLayout, write_text_inside
 
 DEFAULT_PORT = 8765
+DEFAULT_QMD_PORT = 8766
 SOURCE_NAME_PATTERN = r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$"
 """Source names double as folder names under ``mirror/``, so they are kept filesystem-safe."""
 
@@ -75,6 +76,31 @@ class ServerSettings(BaseModel):
 
     host: Literal["127.0.0.1"] = "127.0.0.1"
     port: int = Field(default=DEFAULT_PORT, ge=1024, le=65_535)
+    qmd_port: int = Field(default=DEFAULT_QMD_PORT, ge=1024, le=65_535)
+
+    @model_validator(mode="after")
+    def check_ports_differ(self) -> ServerSettings:
+        """Check that minime and the qmd daemon it supervises use different ports.
+
+        Returns:
+            The validated settings.
+
+        Raises:
+            ValueError: If both ports are the same.
+        """
+        if self.port == self.qmd_port:
+            raise ValueError(f"server.port and server.qmd_port must differ, both are {self.port}.")
+        return self
+
+
+class SyncSettings(BaseModel):
+    """How ``minime serve`` keeps the mirror fresh: a file watcher plus a nightly rescan."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    watch: bool = True
+    nightly_at: str = Field(default="03:00", pattern=r"^([01][0-9]|2[0-3]):[0-5][0-9]$")
+    debounce_s: float = Field(default=2.0, gt=0, le=60)
 
 
 class Config(BaseModel):
@@ -87,6 +113,7 @@ class Config(BaseModel):
     external_services: ExternalServices = ExternalServices()
     profiles: dict[str, tuple[str, ...]] = Field(default_factory=_build_default_profiles)
     server: ServerSettings = ServerSettings()
+    sync: SyncSettings = SyncSettings()
 
     @model_validator(mode="after")
     def check_source_names_unique(self) -> Config:

@@ -69,7 +69,11 @@ def _opens_for_writing(node: ast.Call) -> bool:
     if not modes:
         return False
     mode = modes[0]
-    return not (isinstance(mode, ast.Constant) and mode.value in _READ_MODES)
+    if isinstance(mode, ast.Constant) and isinstance(mode.value, str):
+        return mode.value not in _READ_MODES
+    # A non-literal first argument to `x.open(...)` is a URL or request (urllib), not a mode;
+    # for the builtin `open(path, mode)` an unknown mode counts as a write.
+    return isinstance(node.func, ast.Name)
 
 
 def test_only_the_path_guard_module_writes_files() -> None:

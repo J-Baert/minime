@@ -29,3 +29,30 @@ class ManifestError(MinimeError):
 
 class ExternalServiceError(MinimeError):
     """An external service is switched on but cannot be used as configured."""
+
+
+class QmdError(MinimeError):
+    """qmd is missing, failed, or its search daemon is unreachable."""
+
+
+class InvalidReferenceError(MinimeError):
+    """A document reference, search query or identifier is malformed."""
+
+
+class DocumentNotFoundError(MinimeError, LookupError):
+    """No document, note or skill exists under the given reference."""
+
+
+class ModelDownloadError(MinimeError):
+    """Downloading the search models failed or stalled."""
+
+    def __init__(self, message: str, *, is_certificate_problem: bool = False) -> None:
+        """Record the message and whether TLS inspection is the likely cause.
+
+        Args:
+            message: What went wrong.
+            is_certificate_problem: Whether a stall or certificate error points at
+                a TLS-inspecting proxy.
+        """
+        super().__init__(message)
+        self.is_certificate_problem = is_certificate_problem

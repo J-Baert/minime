@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import argparse
+import asyncio
+import json
 import logging
 import sys
 from collections.abc import Sequence
@@ -11,10 +13,17 @@ from pathlib import Path
 
 from minime.cloud import detect_cloud_sync, read_icloud_synced_folders
 from minime.config import Config, load_config, write_config
-from minime.errors import ConfigError, MinimeError
+from minime.errors import ConfigError, MinimeError, ModelDownloadError, QmdError
 from minime.ingest.pipeline import IngestReport, SourceReport, forget_source, run_ingest
 from minime.init import InitResult, initialize_root
+from minime.jobs import JobRunner
 from minime.paths import DEFAULT_ROOT, DataLayout, build_layout
+from minime.qmd import QmdCli, QmdDaemon, QmdHttp, find_free_port, read_index_config
+from minime.search import SearchMode
+from minime.serve import run_serve
+from minime.service import Minime
+from minime.setup_models import export_system_certificates, setup_models
+from minime.shim import check_daemon, run_shim
 from minime.sources import add_source, build_source, remove_source
 
 EXIT_OK = 0
@@ -33,8 +42,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     """
     parser = _build_parser()
     args = parser.parse_args(argv)
+    default_level = logging.INFO if args.command == "serve" else logging.WARNING
     logging.basicConfig(
-        level=logging.DEBUG if args.verbose else logging.WARNING,
+        level=logging.DEBUG if args.verbose else default_level,
         format="%(levelname)s %(name)s: %(message)s",
     )
     if args.command is None:
@@ -98,7 +108,65 @@ def _build_parser() -> argparse.ArgumentParser:
     ingest.set_defaults(handler=_run_ingest)
 
     _add_source_commands(commands, root_option)
+    _add_service_commands(commands, root_option)
     return parser
+
+
+def _add_service_commands(
+    commands: argparse._SubParsersAction[argparse.ArgumentParser],
+    root_option: argparse.ArgumentParser,
+) -> None:
+    """Add ``serve``, ``mcp``, ``setup-models``, ``status`` and ``search``.
+
+    Args:
+        commands: The top-level sub-command registry.
+        root_option: Parent parser that contributes ``--root``.
+    """
+    serve = commands.add_parser(
+        "serve",
+        parents=[root_option],
+        help="run the minime daemon (MCP over HTTP on 127.0.0.1)",
+        description="Run minime in the foreground: the qmd search daemon, background jobs "
+        "and MCP over HTTP at http://127.0.0.1:<server.port>/mcp/<profile>.",
+    )
+    serve.set_defaults(handler=_run_serve)
+
+    shim = commands.add_parser(
+        "mcp",
+        parents=[root_option],
+        help="stdio MCP shim that forwards to `minime serve`",
+        description="Speak MCP on stdin/stdout for clients that only launch stdio servers. "
+        "Every call is forwarded to the running `minime serve`.",
+    )
+    shim.add_argument("--profile", default="claude", help="client profile (default: claude)")
+    shim.set_defaults(handler=_run_shim)
+
+    models = commands.add_parser(
+        "setup-models",
+        parents=[root_option],
+        help="download the local search models (one-time, ~2 GB)",
+        description="Download qmd's three local search models from Hugging Face. No file "
+        "content is sent. The download is logged in state/external-calls.log.",
+    )
+    models.add_argument(
+        "--trust-system-certificates",
+        action="store_true",
+        help="if the download stalls, export the certificates the Mac trusts system-wide "
+        "and retry (for TLS-inspecting networks); never disables certificate checks",
+    )
+    models.set_defaults(handler=_run_setup_models)
+
+    status = commands.add_parser("status", parents=[root_option], help="show minime's status")
+    status.set_defaults(handler=_run_status)
+
+    search = commands.add_parser("search", parents=[root_option], help="search from the shell")
+    search.add_argument("query", help="what to look for")
+    search.add_argument(
+        "--mode", choices=["keyword", "semantic", "hybrid"], default="hybrid", help="search mode"
+    )
+    search.add_argument("--collection", choices=["mirror", "notes", "skills"], help="collection")
+    search.add_argument("-n", "--limit", type=int, default=10, help="maximum results")
+    search.set_defaults(handler=_run_search)
 
 
 def _add_source_commands(
@@ -226,6 +294,9 @@ def _run_ingest(args: argparse.Namespace) -> int:
         return EXIT_OK
     report = run_ingest(layout, config, only=args.source, force=args.force)
     _report_ingest(report)
+    if read_index_config(layout) is not None:
+        service = Minime(layout, jobs=JobRunner(inline=True), qmd=QmdCli(layout))
+        print(service.reindex_now())
     return EXIT_OK
 
 
@@ -349,3 +420,151 @@ def _summarise_source(source: SourceReport) -> str:
         f"{source.n_unchanged} unchanged",
     ]
     return f"{source.name}: " + ", ".join(parts)
+
+
+def _run_serve(args: argparse.Namespace) -> int:
+    """Handle ``minime serve``.
+
+    Args:
+        args: Parsed arguments with ``root``.
+
+    Returns:
+        The exit code.
+    """
+    _open_data_folder(args.root)
+    run_serve(args.root)
+    return EXIT_OK
+
+
+def _run_shim(args: argparse.Namespace) -> int:
+    """Handle ``minime mcp``.
+
+    Args:
+        args: Parsed arguments with ``root`` and ``profile``.
+
+    Returns:
+        The exit code.
+    """
+    _, config = _open_data_folder(args.root)
+    if args.profile not in config.profiles:
+        known = sorted(config.profiles)
+        raise ConfigError(f"Unknown profile {args.profile!r}; config.yaml defines {known!r}.")
+    check_daemon(config.server.port)
+    asyncio.run(run_shim(port=config.server.port, profile=args.profile))
+    return EXIT_OK
+
+
+def _run_setup_models(args: argparse.Namespace) -> int:
+    """Handle ``minime setup-models``.
+
+    Args:
+        args: Parsed arguments with ``root`` and ``trust_system_certificates``.
+
+    Returns:
+        The exit code.
+    """
+    layout, _ = _open_data_folder(args.root)
+    cli = QmdCli(layout)
+    print("Downloading the search models from Hugging Face (one time, about 2 GB).")
+    print("No file content is sent; the download is logged in state/external-calls.log.")
+    try:
+        result = setup_models(cli, on_output=_echo)
+    except ModelDownloadError as exc:
+        if not exc.is_certificate_problem:
+            raise
+        print(f"\n{exc}", file=sys.stderr)
+        print(_TLS_EXPLANATION, file=sys.stderr)
+        if not (args.trust_system_certificates or _ask_yes("Export and retry?")):
+            return EXIT_ABORTED
+        print(f"Exported system certificates to {export_system_certificates(layout)}")
+        result = setup_models(cli, on_output=_echo)
+    if result.downloaded:
+        print("\nModels downloaded. Search now runs fully offline.")
+    else:
+        print("Models already present; nothing downloaded.")
+    return EXIT_OK
+
+
+_TLS_EXPLANATION = """\
+This usually means the network inspects HTTPS traffic with its own root certificate.
+macOS trusts that certificate, but Node (which qmd uses) does not, so the download hangs.
+minime can export the certificates your Mac already trusts system-wide (System keychain)
+to state/system-ca.pem and let qmd trust them too. Certificate checking stays on."""
+
+
+def _run_status(args: argparse.Namespace) -> int:
+    """Handle ``minime status``.
+
+    Args:
+        args: Parsed arguments with ``root``.
+
+    Returns:
+        The exit code.
+    """
+    layout, config = _open_data_folder(args.root)
+    service = Minime(
+        layout, jobs=JobRunner(inline=True), search_backend=QmdHttp(port=config.server.qmd_port)
+    )
+    print(json.dumps(service.status(), indent=2, ensure_ascii=False))
+    return EXIT_OK
+
+
+def _run_search(args: argparse.Namespace) -> int:
+    """Handle ``minime search``: use the running daemon, or start a temporary one.
+
+    Args:
+        args: Parsed arguments with ``root``, ``query``, ``mode``, ``collection``, ``limit``.
+
+    Returns:
+        The exit code.
+    """
+    layout, config = _open_data_folder(args.root)
+    running = QmdHttp(port=config.server.qmd_port)
+    daemon = None
+    if not running.is_healthy():
+        cli = QmdCli(layout)
+        if read_index_config(layout) is None:
+            raise QmdError("No search index yet; run `minime serve` or `minime ingest` first.")
+        daemon = QmdDaemon(cli, port=find_free_port())
+        daemon.start()
+    try:
+        service = Minime(
+            layout, jobs=JobRunner(inline=True), search_backend=daemon.http if daemon else running
+        )
+        mode: SearchMode = args.mode
+        results = service.search(
+            args.query, mode=mode, collection=args.collection, limit=args.limit
+        )
+    finally:
+        if daemon is not None:
+            daemon.stop()
+    if results.note:
+        print(f"({results.note})", file=sys.stderr)
+    for hit in results.hits:
+        print(f"{hit.score:.2f}  {hit.uri}  {hit.title}")
+    if not results.hits:
+        print("No results.")
+    return EXIT_OK
+
+
+def _echo(text: str) -> None:
+    """Print download progress as it arrives.
+
+    Args:
+        text: A chunk of qmd's output.
+    """
+    print(text, end="", flush=True)
+
+
+def _ask_yes(question: str) -> bool:
+    """Ask a yes/no question on an interactive terminal; non-interactive means no.
+
+    Args:
+        question: The question.
+
+    Returns:
+        Whether the user answered yes.
+    """
+    if not sys.stdin.isatty():
+        return False
+    return input(f"{question} [y/N] ").strip().lower() in {"y", "yes"}

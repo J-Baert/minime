@@ -2,7 +2,7 @@
 
 > Your personal knowledge layer: a local MCP server that serves **skills** and **knowledge** to AI agents. Agents can also maintain it.
 
-Status: draft, 27 Nov 2026; updated after the phase 0 spike (`docs/spikes/phase-0.md`) and phase 1 (28 Nov 2026). Background: `../2026-11-27_session-notes.md`.
+Status: draft, 27 Nov 2026; updated after the phase 0 spike (`docs/spikes/phase-0.md`) and phases 1–5 (28 Nov 2026). Background: `../2026-11-27_session-notes.md`.
 
 ---
 
@@ -31,7 +31,7 @@ Status: draft, 27 Nov 2026; updated after the phase 0 spike (`docs/spikes/phase-
 ```
 
 - **qmd collections:** `mirror` (converted sources), `notes` (the knowledge store) and `skills` (so skills are searchable too).
-- **qmd index location:** a project-local qmd index (`qmd init`) in `state/.qmd/`, so the index lives inside the data folder. qmd is always run with `cwd=state/`. The GGUF models stay in qmd's shared cache `~/.cache/qmd/models`, and the model URIs are pinned in `state/.qmd/index.yml`. *(Added after phase 0: the spike confirmed that project-local indexes work.)*
+- **qmd index location:** a project-local qmd index (`qmd init`) in `state/.qmd/`, so the index lives inside the data folder. qmd is always run with `cwd=state/` **and `PWD=state/`**. *(Phase 2 finding:)* qmd locates the local index through `$PWD`, not the real working directory; with only `cwd` set, `qmd init` wrote `.qmd/` into the caller's folder and collections landed in the user's **global** qmd index. minime therefore also refuses to run any qmd command except `init` until `state/.qmd/index.yml` exists. The GGUF models stay in qmd's shared cache `~/.cache/qmd/models`, and the model URIs are pinned in `state/.qmd/index.yml`. *(Added after phase 0: the spike confirmed that project-local indexes work.)*
 - **Mirror document format** *(extended after phase 0, see spike report §2.2, §2.4, §3.2)*:
   - **Front-matter, top level** (human-readable): `source`, `source_path`, `source_rel_path`, `source_hash`, `source_size`, `source_mtime`, `converted_at`, `converter`, `mirror_format`, `status` (`ok`/`empty`/`failed`/`skipped`), `external_services: []`, plus `empty: true` and a `note` (why it failed or was skipped) when they apply. *(Fields after `source_mtime` added in phase 1.)*
   - **Front-matter, `qmd.metadata` block** (filterable in search): scalars and non-empty flat arrays **only**, e.g. `source_ext`, `source_name`, `uses_external_services: false`. **No empty arrays, nulls or nested objects**: qmd silently drops such a document from filtered search. So `external_services` is copied in only when it is non-empty.
@@ -131,6 +131,18 @@ Phases 1–3 make an **MVP that is usable right away**: searchable files plus no
 - **Failures** are mirrored with `status: failed` and the error in `note`, and are **not retried** until the file or the fingerprint changes, or `--force`. One broken file never stops a run.
 - **Deletes:** a deleted file loses its mirror document (empty folders are pruned). A source removed from the config loses its whole mirror folder. A source folder that is missing (e.g. an unmounted drive) is reported and its mirror is **kept**. Mirror files no manifest entry accounts for are swept.
 - **Archives** (`.zip`) are out of scope for v1.
+
+**Phase 2 as built** *(28 Nov 2026)*:
+- **CLI:** `minime serve` (foreground daemon), `minime mcp [--profile]` (stdio shim), `minime setup-models [--trust-system-certificates]`, `minime status`, `minime search`. `minime ingest` also refreshes the index once one exists.
+- **The stdio shim forwards to `minime serve`** over HTTP instead of running its own server, so there is one writer and one watcher however a client connects. If `serve` is not running, the shim says so.
+- **MCP over HTTP:** `/mcp/<profile>` per profile in `config.yaml`, plus `/health`. The SDK's DNS-rebinding protection is on (a wrong `Host` header is refused). Tool errors carry minime's own message to the agent.
+- **Search:** `hybrid` falls back to `keyword` (with a note) when the models are missing; `semantic` then fails with "run `minime setup-models`". `keyword` skips the reranker, so it needs no models. `get` reads through the path guard: `..`, absolute paths and symlinks out of a collection are refused.
+- **No implicit downloads:** every qmd process except `setup-models` runs with `HF_ENDPOINT` pointed at a closed local port, and embedding only runs when all three models are present in qmd's cache.
+- **No proxies on loopback:** the qmd HTTP client and the shim ignore `HTTP(S)_PROXY`, so traffic to `127.0.0.1` cannot be routed through a corporate proxy.
+- **qmd daemon supervision:** health check every 15 s with restart; a daemon left over from a crashed run is found through `state/qmd-daemon.pid` and stopped. `serve` turns SIGTERM into a normal exit (uvicorn re-raises it, which would otherwise skip cleanup).
+- **Background jobs:** ingest and reindex run on one worker thread; identical waiting jobs collapse into one. `add_source` returns at once; `status` shows running, waiting and recent jobs.
+- **`setup-models` and TLS inspection:** instead of exporting one named root, minime exports all certificates of the macOS System keychain (the roots the Mac already trusts) to `state/system-ca.pem`, only with the user's OK, and reuses that file on later runs. A pull that shows no output for 90 s is stopped.
+- Client setup: `docs/clients.md`.
 
 **`minime setup-models` (phase 2)** *(added after phase 0, spike §2.5)*: it runs `qmd pull` itself, with progress and a stall timeout. On corporate networks, HTTPS often goes through a TLS-inspecting proxy whose root CA Node does not trust. `qmd pull` then **hangs forever without an error**. On a stall or a certificate error, `setup-models` explains this. With the user's OK, it exports that inspection root from the macOS System keychain to `state/` and retries with `NODE_EXTRA_CA_CERTS`. That adds one CA; it never disables TLS verification. The download is logged as an external call.
 

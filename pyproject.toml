@@ -72,6 +72,7 @@ max-complexity = 12
 
 [tool.ruff.lint.per-file-ignores]
 "tests/**" = ["D", "PLR"]
+"tests/support/**" = ["D", "PLR", "T20"]  # a fake CLI prints like the real one
 "src/minime/cli.py" = ["T20"]  # the CLI is the shell; it talks to the user on stdout/stderr
 
 [tool.ruff.format]
