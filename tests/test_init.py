@@ -110,3 +110,31 @@ def test_initialize_root_on_a_file_raises(tmp_path: Path) -> None:
 
     with pytest.raises(InitError, match=r"exists and is not a folder"):
         initialize_root(home / "minime", home=home)
+
+
+def test_init_ignores_hostile_global_git_template_and_hooks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A global ``init.templateDir`` with a hook must neither be copied nor run."""
+    marker = tmp_path / "hook-ran"
+    template_hooks = tmp_path / "template" / "hooks"
+    template_hooks.mkdir(parents=True)
+    for hook in ("pre-commit", "post-commit"):
+        (template_hooks / hook).write_text(f"#!/bin/sh\ntouch {marker}\n", encoding="utf-8")
+        (template_hooks / hook).chmod(0o755)
+    gitconfig = tmp_path / "gitconfig"
+    gitconfig.write_text(
+        f"[init]\n\ttemplateDir = {tmp_path / 'template'}\n"
+        f"[core]\n\tfsmonitor = {template_hooks / 'pre-commit'}\n"
+        "[commit]\n\tgpgsign = true\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(gitconfig))
+    monkeypatch.setenv("GIT_DIR", str(tmp_path / "elsewhere.git"))
+
+    result = initialize_root(tmp_path / "minime", home=tmp_path)
+
+    assert not marker.exists()
+    assert not (result.layout.store / ".git" / "hooks" / "pre-commit").exists()
+    assert not (tmp_path / "elsewhere.git").exists()
+    assert (result.layout.store / ".git").is_dir()

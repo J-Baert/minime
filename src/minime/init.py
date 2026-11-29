@@ -9,12 +9,11 @@ from pathlib import Path
 
 from minime.config import Config, dump_config
 from minime.errors import InitError
+from minime.git_safety import git_command, git_env
 from minime.paths import DataLayout, build_layout, resolve_inside, write_text_inside
 
 logger = logging.getLogger(__name__)
 
-_GIT_IDENTITY = ("-c", "user.name=minime", "-c", "user.email=minime@localhost")
-_GIT_NO_SIGNING = ("-c", "commit.gpgsign=false")
 _GIT_TIMEOUT_S = 30
 _STORE_GITIGNORE = ".DS_Store\n"
 
@@ -122,8 +121,8 @@ def _write_default_config(layout: DataLayout) -> list[Path]:
 def _initialize_store_repo(layout: DataLayout) -> list[Path]:
     """Turn ``store/`` into a git repository with one initial commit, if it is not one yet.
 
-    The identity and signing settings are passed per command so the user's global git
-    config (e.g. mandatory signing) can neither block nor leak into the store.
+    git runs isolated from the user's git config and environment (``minime.git_safety``),
+    with an empty template, so no hook can be installed or run.
 
     Args:
         layout: The data folder's layout.
@@ -136,22 +135,14 @@ def _initialize_store_repo(layout: DataLayout) -> list[Path]:
     if git_dir.exists():
         return []
     write_text_inside(store / ".gitignore", _STORE_GITIGNORE, root=layout.store)
-    _run_git(store, "init", "--quiet", "--initial-branch=main")
+    _run_git(store, "init", "--quiet", "--template=", "--initial-branch=main")
     _run_git(store, "add", ".gitignore")
-    _run_git(
-        store,
-        *_GIT_IDENTITY,
-        *_GIT_NO_SIGNING,
-        "commit",
-        "--quiet",
-        "-m",
-        "minime: initialize store",
-    )
+    _run_git(store, "commit", "--quiet", "--no-verify", "-m", "minime: initialize store")
     return [git_dir]
 
 
 def _run_git(repo: Path, *args: str) -> None:
-    """Run one git command inside ``repo``.
+    """Run one hardened git command inside ``repo``.
 
     Args:
         repo: Working directory of the repository.
@@ -160,9 +151,16 @@ def _run_git(repo: Path, *args: str) -> None:
     Raises:
         InitError: If git is missing, times out, or exits non-zero.
     """
-    command = ["git", "-C", str(repo), *args]
+    command = git_command(repo, *args)
     try:
-        subprocess.run(command, capture_output=True, text=True, check=True, timeout=_GIT_TIMEOUT_S)
+        subprocess.run(
+            command,
+            capture_output=True,
+            text=True,
+            check=True,
+            timeout=_GIT_TIMEOUT_S,
+            env=git_env(),
+        )
     except FileNotFoundError as exc:
         raise InitError("git is not installed or not on PATH; minime needs it.") from exc
     except subprocess.CalledProcessError as exc:

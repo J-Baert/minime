@@ -29,6 +29,7 @@ from collections.abc import Iterator, Sequence
 from dataclasses import dataclass, field
 
 from minime.errors import ChangeNotFoundError, NoChangeError, RevertConflictError, StoreError
+from minime.git_safety import git_command, git_env
 from minime.paths import DataLayout
 
 logger = logging.getLogger(__name__)
@@ -38,18 +39,6 @@ AUTHOR_KEY = "Minime-Author"
 PROFILE_KEY = "Minime-Profile"
 REVERTS_KEY = "Minime-Reverts"
 _TRAILER_KEYS = (CHANGE_ID_KEY, AUTHOR_KEY, PROFILE_KEY, REVERTS_KEY)
-_GIT_SAFETY = (
-    "-c",
-    "core.hooksPath=/dev/null",
-    "-c",
-    "commit.gpgsign=false",
-    "-c",
-    "user.name=minime",
-    "-c",
-    "user.email=minime@localhost",
-    "-c",
-    "core.quotepath=false",
-)
 _GIT_TIMEOUT_S = 60
 _RECORD = "\x1e"
 _FIELD = "\x1f"
@@ -358,8 +347,8 @@ class GitStore:
         """
         try:
             completed = subprocess.run(
-                ["git", *_GIT_SAFETY, *args],
-                cwd=self._layout.store,
+                git_command(self._layout.store, *args),
+                env=git_env(),
                 input=stdin,
                 capture_output=True,
                 text=True,
