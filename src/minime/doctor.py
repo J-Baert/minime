@@ -19,7 +19,7 @@ from minime.cloud import detect_cloud_sync, read_icloud_synced_folders
 from minime.config import Config, load_config
 from minime.errors import ConfigError
 from minime.models import are_models_ready, check_models, find_model_cache_dir
-from minime.paths import build_layout
+from minime.paths import build_layout, is_private
 from minime.qmd import read_index_config
 
 QMD_TESTED_VERSION = "2.9"
@@ -85,7 +85,7 @@ def run_checks(
     if config is None:
         fix = f"Run `minime init --root {root}`."
         return [*checks, Check("data folder", "fail", f"No minime data folder at {root}.", fix)]
-    checks.append(Check("data folder", "ok", str(layout.root)))
+    checks.append(_check_data_folder(layout.root))
     checks.append(_check_cloud(layout.root, home=home))
     index = read_index_config(layout)
     if index is None:
@@ -161,6 +161,26 @@ def _check_qmd(tools: Probes) -> Check:
             f"If search misbehaves: `npm install -g @tobilu/qmd@{QMD_TESTED_VERSION}`.",
         )
     return Check("qmd", "ok", found)
+
+
+def _check_data_folder(root: Path) -> Check:
+    """Check that only the owner can open the data folder.
+
+    Args:
+        root: The data folder.
+
+    Returns:
+        The check.
+    """
+    if is_private(root):
+        return Check("data folder", "ok", f"{root} (owner only)")
+    mode = oct(root.stat().st_mode & 0o777)[2:]
+    return Check(
+        "data folder",
+        "warn",
+        f"{root} has mode {mode}: other users of this Mac can read your mirror, notes and logs.",
+        f"Run `chmod 700 {root}` (or `minime init`, which repairs it).",
+    )
 
 
 def _check_cloud(root: Path, *, home: Path) -> Check:

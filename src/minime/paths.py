@@ -16,6 +16,10 @@ DEFAULT_ROOT = Path("~/minime")
 CONFIG_FILENAME = "config.yaml"
 MANIFEST_FILENAME = "manifest.json"
 EXTERNAL_CALLS_FILENAME = "external-calls.log"
+PRIVATE_UMASK = 0o077
+"""umask for minime and its child processes: new files 0600, new folders 0700."""
+PRIVATE_DIR_MODE = 0o700
+_GROUP_OTHER_BITS = 0o077
 COLLECTION_NAMES = ("mirror", "notes", "skills")
 """Search collections; each maps to one folder of the data layout."""
 
@@ -225,6 +229,38 @@ def open_log_handler_inside(
     return logging.handlers.RotatingFileHandler(
         target, maxBytes=max_bytes, backupCount=backups, encoding="utf-8"
     )
+
+
+def is_private(path: Path) -> bool:
+    """Return whether only the owner can access ``path`` (no group or other bits).
+
+    Args:
+        path: An existing file or folder.
+
+    Returns:
+        Whether its mode has no group or other permissions.
+    """
+    return path.stat().st_mode & _GROUP_OTHER_BITS == 0
+
+
+def restrict_to_owner(root: Path) -> bool:
+    """Make the data folder itself ``0700`` if group or others can access it.
+
+    Everything minime keeps lives below this folder, so this one mode protects the
+    mirror, notes, index, logs and config from other users of the Mac, whatever
+    the modes of the files inside.
+
+    Args:
+        root: The data folder (the only path this helper changes).
+
+    Returns:
+        Whether the mode was changed.
+    """
+    target = resolve_inside(root, root=root)
+    if is_private(target):
+        return False
+    target.chmod(PRIVATE_DIR_MODE)
+    return True
 
 
 def delete_inside(path: Path, *, root: Path) -> bool:

@@ -6,6 +6,7 @@ developer's Finder preferences nor depend on them.
 
 from __future__ import annotations
 
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -51,6 +52,20 @@ def test_init_with_default_root_creates_minime_in_home(
     assert code == cli.EXIT_OK
     assert (home / "minime" / "config.yaml").is_file()
     assert "Created minime data folder" in capsys.readouterr().out
+
+
+def test_cli_creates_files_readable_by_owner_only(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    home = _fake_home(tmp_path, monkeypatch)
+    previous = os.umask(0o022)
+    try:
+        cli.main(["init"])
+    finally:
+        os.umask(previous)
+
+    assert (home / "minime" / "config.yaml").stat().st_mode & 0o777 == 0o600
+    assert (home / "minime" / "store").stat().st_mode & 0o777 == 0o700
 
 
 def test_init_installs_builtin_routines_and_agents(

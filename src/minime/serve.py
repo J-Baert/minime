@@ -18,7 +18,7 @@ from minime.config import load_config
 from minime.errors import ConfigError
 from minime.jobs import JobRunner
 from minime.mcp_server import build_http_app
-from minime.paths import DataLayout, build_layout, open_log_handler_inside
+from minime.paths import DataLayout, build_layout, open_log_handler_inside, restrict_to_owner
 from minime.qmd import QmdCli, is_port_free
 from minime.qmd_search import QmdSearchProcess
 from minime.service import Minime
@@ -50,6 +50,8 @@ def run_serve(root: Path) -> None:
             "running?). Stop that process, or set server.port in config.yaml."
         )
         raise ConfigError(message)
+    if restrict_to_owner(layout.root):
+        logger.warning("Data folder %s was readable by other users; now owner-only", layout.root)
     log_handler = _attach_log_file(layout)
     jobs = JobRunner()
     qmd = QmdCli(layout)

@@ -6,6 +6,7 @@ import argparse
 import asyncio
 import json
 import logging
+import os
 import sys
 from collections.abc import Sequence
 from importlib.metadata import version
@@ -20,7 +21,7 @@ from minime.gitstore import GitStore
 from minime.ingest.pipeline import IngestReport, SourceReport, forget_source, run_ingest
 from minime.init import InitResult, initialize_root
 from minime.jobs import JobRunner
-from minime.paths import DEFAULT_ROOT, DataLayout, build_layout
+from minime.paths import DEFAULT_ROOT, PRIVATE_UMASK, DataLayout, build_layout
 from minime.qmd import QmdCli, read_index_config
 from minime.qmd_search import QmdSearchProcess
 from minime.routines import install_routines
@@ -48,6 +49,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     Returns:
         The process exit code.
     """
+    os.umask(PRIVATE_UMASK)  # everything minime and its qmd/git children create is owner-only
     parser = _build_parser()
     args = parser.parse_args(argv)
     default_level = logging.INFO if args.command == "serve" else logging.WARNING

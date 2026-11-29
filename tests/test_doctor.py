@@ -95,3 +95,14 @@ def test_doctor_warns_when_models_are_missing(tmp_path: Path) -> None:
         "warn",
         "Run `minime setup-models` (one time, about 2 GB).",
     )
+
+
+def test_doctor_warns_when_data_folder_is_open_to_other_users(tmp_path: Path) -> None:
+    layout = build_data_folder(tmp_path)
+    layout.root.chmod(0o755)
+
+    checks = run_checks(layout.root, home=tmp_path / "home", probes=_probes())
+
+    level, fix = _by_name(checks)["data folder"]
+    assert level == "warn"
+    assert fix == f"Run `chmod 700 {layout.root}` (or `minime init`, which repairs it)."

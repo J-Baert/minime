@@ -10,7 +10,13 @@ from pathlib import Path
 from minime.config import Config, dump_config
 from minime.errors import InitError
 from minime.git_safety import git_command, git_env
-from minime.paths import DataLayout, build_layout, resolve_inside, write_text_inside
+from minime.paths import (
+    DataLayout,
+    build_layout,
+    resolve_inside,
+    restrict_to_owner,
+    write_text_inside,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -54,7 +60,12 @@ def initialize_root(root: Path, *, home: Path) -> InitResult:
     _check_root_is_safe(layout, home=home.expanduser().resolve())
     was_initialized = layout.config_file.is_file()
 
-    created = [*_create_directories(layout), *_write_default_config(layout)]
+    created = _create_directories(layout)
+    if restrict_to_owner(layout.root):
+        logger.warning(
+            "Init root=%s was readable by other users; now owner-only (0700)", layout.root
+        )
+    created += _write_default_config(layout)
     created += _initialize_store_repo(layout)
     logger.info(
         "Init root=%s created=%d was_initialized=%s", layout.root, len(created), was_initialized

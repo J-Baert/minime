@@ -138,3 +138,18 @@ def test_init_ignores_hostile_global_git_template_and_hooks(
     assert not (result.layout.store / ".git" / "hooks" / "pre-commit").exists()
     assert not (tmp_path / "elsewhere.git").exists()
     assert (result.layout.store / ".git").is_dir()
+
+
+def test_init_makes_data_folder_owner_only(tmp_path: Path) -> None:
+    result = initialize_root(tmp_path / "minime", home=tmp_path)
+
+    assert result.layout.root.stat().st_mode & 0o777 == 0o700
+
+
+def test_init_repairs_existing_data_folder_open_to_others(tmp_path: Path) -> None:
+    result = initialize_root(tmp_path / "minime", home=tmp_path)
+    result.layout.root.chmod(0o755)
+
+    initialize_root(tmp_path / "minime", home=tmp_path)
+
+    assert result.layout.root.stat().st_mode & 0o777 == 0o700
