@@ -21,13 +21,14 @@ from minime.ingest.pipeline import IngestReport, SourceReport, forget_source, ru
 from minime.init import InitResult, initialize_root
 from minime.jobs import JobRunner
 from minime.paths import DEFAULT_ROOT, DataLayout, build_layout
-from minime.qmd import QmdCli, QmdDaemon, QmdHttp, find_free_port, read_index_config
+from minime.qmd import QmdCli, read_index_config
+from minime.qmd_search import QmdSearchProcess
 from minime.routines import install_routines
 from minime.search import SearchMode
 from minime.serve import run_serve
 from minime.service import Minime
 from minime.setup_models import export_system_certificates, setup_models
-from minime.shim import check_daemon, run_shim
+from minime.shim import check_daemon, is_serve_running, run_shim
 from minime.sources import add_source, build_source, remove_source
 
 EXIT_OK = 0
@@ -552,10 +553,10 @@ def _run_status(args: argparse.Namespace) -> int:
         The exit code.
     """
     layout, config = _open_data_folder(args.root)
-    service = Minime(
-        layout, jobs=JobRunner(inline=True), search_backend=QmdHttp(port=config.server.qmd_port)
-    )
-    print(json.dumps(service.status(), indent=2, ensure_ascii=False))
+    service = Minime(layout, jobs=JobRunner(inline=True))
+    status = service.status()
+    status["search"]["serve_running"] = is_serve_running(config.server.port)
+    print(json.dumps(status, indent=2, ensure_ascii=False))
     return EXIT_OK
 
 
@@ -578,7 +579,10 @@ def _run_doctor(args: argparse.Namespace) -> int:
 
 
 def _run_search(args: argparse.Namespace) -> int:
-    """Handle ``minime search``: use the running daemon, or start a temporary one.
+    """Handle ``minime search`` with a temporary qmd search process of its own.
+
+    ``serve``'s qmd is reachable only through its pipes, so the CLI starts its own
+    (fast for keyword search; semantic search loads the models first).
 
     Args:
         args: Parsed arguments with ``root``, ``query``, ``mode``, ``collection``, ``limit``.
@@ -586,26 +590,19 @@ def _run_search(args: argparse.Namespace) -> int:
     Returns:
         The exit code.
     """
-    layout, config = _open_data_folder(args.root)
-    running = QmdHttp(port=config.server.qmd_port)
-    daemon = None
-    if not running.is_healthy():
-        cli = QmdCli(layout)
-        if read_index_config(layout) is None:
-            raise QmdError("No search index yet; run `minime serve` or `minime ingest` first.")
-        daemon = QmdDaemon(cli, port=find_free_port())
-        daemon.start()
+    layout, _ = _open_data_folder(args.root)
+    if read_index_config(layout) is None:
+        raise QmdError("No search index yet; run `minime serve` or `minime ingest` first.")
+    search = QmdSearchProcess(QmdCli(layout), pid_file=False)
+    search.start()
     try:
-        service = Minime(
-            layout, jobs=JobRunner(inline=True), search_backend=daemon.http if daemon else running
-        )
+        service = Minime(layout, jobs=JobRunner(inline=True), search_backend=search)
         mode: SearchMode = args.mode
         results = service.search(
             args.query, mode=mode, collection=args.collection, limit=args.limit
         )
     finally:
-        if daemon is not None:
-            daemon.stop()
+        search.stop()
     if results.note:
         print(f"({results.note})", file=sys.stderr)
     for hit in results.hits:

@@ -97,3 +97,10 @@ def test_nightly_at_typed_without_quotes_is_read_as_time(tmp_path: Path) -> None
     config = load_config(_write(tmp_path, "sync:\n  nightly_at: 13:30\n"))
 
     assert config.sync.nightly_at == "13:30"
+
+
+def test_load_config_drops_qmd_port_from_older_files(tmp_path: Path) -> None:
+    config = load_config(_write(tmp_path, "server:\n  port: 8765\n  qmd_port: 8766\n"))
+
+    assert config.server.port == 8765
+    assert "qmd_port" not in dump_config(config)

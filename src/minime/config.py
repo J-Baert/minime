@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
 import yaml
 from pydantic import (
@@ -19,7 +19,6 @@ from minime.errors import ConfigError
 from minime.paths import DataLayout, write_text_inside
 
 DEFAULT_PORT = 8765
-DEFAULT_QMD_PORT = 8766
 DEFAULT_EMBED_MODEL = "hf:ggml-org/embeddinggemma-300M-GGUF/embeddinggemma-300M-Q8_0.gguf"
 """qmd's own default. It matched or beat Qwen3-Embedding-0.6B on cross-lingual NL/EN/FR/DE
 queries at half the size; see PLAN.md Q6. Re-check on real documents."""
@@ -86,21 +85,23 @@ class ServerSettings(BaseModel):
 
     host: Literal["127.0.0.1"] = "127.0.0.1"
     port: int = Field(default=DEFAULT_PORT, ge=1024, le=65_535)
-    qmd_port: int = Field(default=DEFAULT_QMD_PORT, ge=1024, le=65_535)
 
-    @model_validator(mode="after")
-    def check_ports_differ(self) -> ServerSettings:
-        """Check that minime and the qmd daemon it supervises use different ports.
+    @model_validator(mode="before")
+    @classmethod
+    def check_drop_qmd_port(cls, data: Any) -> Any:
+        """Accept and drop ``qmd_port`` from older config files.
+
+        qmd used to listen on that port; it now runs over pipes with no port.
+
+        Args:
+            data: The raw ``server`` section.
 
         Returns:
-            The validated settings.
-
-        Raises:
-            ValueError: If both ports are the same.
+            The section without ``qmd_port``.
         """
-        if self.port == self.qmd_port:
-            raise ValueError(f"server.port and server.qmd_port must differ, both are {self.port}.")
-        return self
+        if isinstance(data, dict) and "qmd_port" in data:
+            return {k: v for k, v in data.items() if k != "qmd_port"}
+        return data
 
 
 class SyncSettings(BaseModel):

@@ -38,23 +38,34 @@ def build_endpoint(port: int, profile: str) -> str:
     return f"http://127.0.0.1:{port}/mcp/{profile}"
 
 
+def is_serve_running(port: int) -> bool:
+    """Return whether ``minime serve`` answers its health check on 127.0.0.1 (proxies ignored).
+
+    Args:
+        port: ``server.port`` from the config.
+
+    Returns:
+        Whether minime answered.
+    """
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    try:
+        with opener.open(f"http://127.0.0.1:{port}/health", timeout=3) as response:
+            return bool(json.load(response).get("server") == SHIM_NAME)
+    except (OSError, ValueError):
+        return False
+
+
 def check_daemon(port: int) -> None:
-    """Check that ``minime serve`` answers on 127.0.0.1, ignoring proxy settings.
+    """Check that ``minime serve`` answers on 127.0.0.1.
 
     Args:
         port: ``server.port`` from the config.
 
     Raises:
-        ConfigError: If the daemon does not answer.
+        ConfigError: If it does not answer.
     """
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-    try:
-        with opener.open(f"http://127.0.0.1:{port}/health", timeout=3) as response:
-            if json.load(response).get("server") == SHIM_NAME:
-                return
-    except (OSError, ValueError):
-        pass
-    raise ConfigError(f"minime serve is not running on 127.0.0.1:{port}; start it first.")
+    if not is_serve_running(port):
+        raise ConfigError(f"minime serve is not running on 127.0.0.1:{port}; start it first.")
 
 
 def build_proxy_server(upstream: Client) -> Server[Any]:

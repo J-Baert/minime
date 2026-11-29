@@ -11,7 +11,9 @@ QMD_TRUST_LOCAL_CONFIG) as a JSON line in
   named in index.yml in
   ``$XDG_CACHE_HOME/qmd/models``, ``stall`` sleeps, ``spin`` redraws a spinner
   forever (like a TLS-blocked ``qmd pull --progress``), ``cert`` fails with a TLS error.
-- ``mcp --http --host H --port P``: serves ``/health`` and ``/query`` (canned result).
+- ``mcp``: MCP over stdio (one JSON-RPC message per line): ``initialize``, ``ping`` and
+  ``tools/call`` of ``query`` (canned result). ``$FAKE_QMD_MCP=hang`` never answers a
+  ``tools/call``; ``error`` answers it with ``isError``.
 """
 
 from __future__ import annotations
@@ -20,7 +22,6 @@ import json
 import os
 import sys
 import time
-from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 
 import yaml
@@ -34,7 +35,7 @@ CANNED = {
     "results": [
         {
             "docid": "#abc",
-            "file": "qmd://mirror/docs/Plan%20X.docx.md",
+            "file": "mirror/docs/Plan X.docx.md",
             "title": "Plan X",
             "score": 0.9,
             "line": 3,
@@ -84,7 +85,10 @@ def main(argv: list[str]) -> int:
     if command == ["pull"]:
         return _pull(os.environ.get("FAKE_QMD_PULL", "ok"), index)
     if command == ["mcp"]:
-        _serve(int(argv[argv.index("--port") + 1]), argv[argv.index("--host") + 1])
+        if "--http" in argv:
+            print("fake qmd: minime must not start qmd on a network port", file=sys.stderr)
+            return 2
+        _serve_stdio(os.environ.get("FAKE_QMD_MCP", "ok"))
         return 0
     print(f"fake qmd: unsupported {argv}", file=sys.stderr)
     return 2
@@ -111,32 +115,38 @@ def _pull(mode: str, index: Path) -> int:
     return 0
 
 
-class _Handler(BaseHTTPRequestHandler):
-    def do_GET(self) -> None:
-        self._json({"status": "ok", "uptime": 1} if self.path == "/health" else {}, 200)
-
-    def do_POST(self) -> None:
-        length = int(self.headers.get("Content-Length", 0))
-        body = json.loads(self.rfile.read(length) or b"{}")
-        if os.environ.get("FAKE_QMD_LOG"):
+def _serve_stdio(mode: str) -> None:
+    for line in sys.stdin:
+        message = json.loads(line)
+        if "id" not in message:
+            continue
+        method = message.get("method")
+        if method == "initialize":
+            result: dict = {
+                "protocolVersion": message["params"]["protocolVersion"],
+                "capabilities": {"tools": {}},
+                "serverInfo": {"name": "fake-qmd", "version": "0"},
+            }
+        elif method == "ping":
+            result = {}
+        elif method == "tools/call":
             with open(os.environ["FAKE_QMD_LOG"], "a", encoding="utf-8") as log:
-                log.write(json.dumps({"query": body}) + "\n")
-        self._json(CANNED, 200)
-
-    def _json(self, payload: object, code: int) -> None:
-        data = json.dumps(payload).encode()
-        self.send_response(code)
-        self.send_header("Content-Type", "application/json")
-        self.send_header("Content-Length", str(len(data)))
-        self.end_headers()
-        self.wfile.write(data)
-
-    def log_message(self, *args: object) -> None:
-        return
-
-
-def _serve(port: int, host: str) -> None:
-    HTTPServer((host, port), _Handler).serve_forever()
+                log.write(json.dumps({"query": message["params"]["arguments"]}) + "\n")
+            if mode == "hang":
+                continue
+            if mode == "error":
+                result = {"isError": True, "content": [{"type": "text", "text": "Error: broken"}]}
+            else:
+                result = {
+                    "content": [{"type": "text", "text": "1 result"}],
+                    "structuredContent": CANNED,
+                }
+        else:
+            result = {}
+        sys.stdout.write(
+            json.dumps({"jsonrpc": "2.0", "id": message["id"], "result": result}) + "\n"
+        )
+        sys.stdout.flush()
 
 
 if __name__ == "__main__":

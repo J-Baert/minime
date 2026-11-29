@@ -11,7 +11,6 @@ import pytest
 from helpers import build_data_folder
 from minime.config import Config, ServerSettings, write_config
 from minime.errors import ConfigError
-from minime.qmd import find_free_port
 from minime.serve import LOG_FILE, _attach_log_file, run_serve
 
 
@@ -30,7 +29,9 @@ def test_serve_log_file_receives_info_messages(tmp_path: Path) -> None:
 
 def test_serve_with_taken_port_fails_before_starting_anything(tmp_path: Path) -> None:
     layout = build_data_folder(tmp_path)
-    port = find_free_port()
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
     write_config(Config(server=ServerSettings(port=port)), layout=layout)
 
     with socket.socket() as taken:

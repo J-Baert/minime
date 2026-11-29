@@ -213,7 +213,6 @@ profiles:
   claude: [all]
 server:
   port: 8765                      # minime's MCP port on 127.0.0.1
-  qmd_port: 8766                  # the search engine's port on 127.0.0.1
 sync:
   watch: true                     # react to file changes within seconds
   nightly_at: "03:00"             # full rescan, local time

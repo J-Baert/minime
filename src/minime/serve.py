@@ -1,8 +1,8 @@
 """``minime serve``: the background daemon behind every MCP client.
 
-It starts one supervised qmd search daemon, the job runner, the sync machinery
-(file watcher, startup and nightly rescans) and the MCP HTTP app on 127.0.0.1,
-then keeps them running until interrupted.
+It starts one supervised qmd search process (over pipes, no port), the job runner,
+the sync machinery (file watcher, startup and nightly rescans) and the MCP HTTP app
+on 127.0.0.1, then keeps them running until interrupted.
 """
 
 from __future__ import annotations
@@ -19,7 +19,8 @@ from minime.errors import ConfigError
 from minime.jobs import JobRunner
 from minime.mcp_server import build_http_app
 from minime.paths import DataLayout, build_layout, open_log_handler_inside
-from minime.qmd import QmdCli, QmdDaemon, is_port_free
+from minime.qmd import QmdCli, is_port_free
+from minime.qmd_search import QmdSearchProcess
 from minime.service import Minime
 from minime.sync import SyncManager
 
@@ -54,12 +55,12 @@ def run_serve(root: Path) -> None:
     qmd = QmdCli(layout)
     qmd.ensure_collections()
     qmd.ensure_embed_model(config.search.embed_model)
-    daemon = QmdDaemon(qmd, port=config.server.qmd_port)
-    daemon.start()
-    service = Minime(layout, jobs=jobs, qmd=qmd, search_backend=daemon.http)
+    search = QmdSearchProcess(qmd)
+    search.start()
+    service = Minime(layout, jobs=jobs, qmd=qmd, search_backend=search)
     stop = threading.Event()
     supervisor = threading.Thread(
-        target=_supervise, args=(daemon, stop), name="minime-qmd-supervisor", daemon=True
+        target=_supervise, args=(search, stop), name="minime-qmd-supervisor", daemon=True
     )
     sync = SyncManager(
         layout,
@@ -82,7 +83,7 @@ def run_serve(root: Path) -> None:
         ",".join(config.profiles),
     )
     # uvicorn re-raises SIGTERM after its graceful shutdown; with the default handler
-    # that would kill the process before the finally block stops the qmd daemon.
+    # that would kill the process before the finally block stops qmd.
     signal.signal(signal.SIGTERM, _exit_on_sigterm)
     try:
         server.run()
@@ -90,23 +91,23 @@ def run_serve(root: Path) -> None:
         stop.set()
         sync.stop()
         jobs.stop()
-        daemon.stop()
+        search.stop()
         logging.getLogger().removeHandler(log_handler)
         log_handler.close()
 
 
-def _supervise(daemon: QmdDaemon, stop: threading.Event) -> None:
-    """Check the qmd daemon periodically and restart it when it is down.
+def _supervise(search: QmdSearchProcess, stop: threading.Event) -> None:
+    """Check the qmd search process periodically and restart it when it is down.
 
     Args:
-        daemon: The daemon to watch.
+        search: The process to watch.
         stop: Set to end supervision.
     """
     while not stop.wait(SUPERVISE_INTERVAL_S):
         try:
-            daemon.ensure_running()
+            search.ensure_running()
         except Exception:  # supervisor boundary: log and keep trying on the next tick
-            logger.exception("qmd daemon restart failed")
+            logger.exception("qmd search restart failed")
 
 
 def _exit_on_sigterm(signum: int, frame: object) -> None:
