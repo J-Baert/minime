@@ -17,12 +17,12 @@ from typing import Any
 
 from minime.agent_desk import AgentDesk
 from minime.catalog import Catalog
-from minime.config import Config, load_config, write_config
+from minime.config import Config, load_config
 from minime.errors import ConfigError, DocumentNotFoundError, MinimeError, QmdError
 from minime.gitstore import Change, GitStore
 from minime.ingest.convert import Converter
 from minime.ingest.manifest import load_manifest
-from minime.ingest.pipeline import forget_source, run_ingest, summarise_ingest
+from minime.ingest.pipeline import run_ingest, summarise_ingest
 from minime.jobs import JobRunner
 from minime.models import ModelStatus, are_models_ready, check_models, find_model_cache_dir
 from minime.note_book import NoteBook
@@ -40,7 +40,7 @@ from minime.search import (
 )
 from minime.skill_desk import SkillDesk
 from minime.skill_library import SkillLibrary
-from minime.sources import add_source, build_source, remove_source
+from minime.source_desk import SourceDesk
 
 logger = logging.getLogger(__name__)
 
@@ -93,6 +93,15 @@ class Minime:
         self.agents = AgentDesk(layout, self.store, allowed_for=self._allowed)
         self.notes = NoteBook(layout, self.store, now=self._now)
         self.catalog = Catalog(layout, self.notes)
+        self.sources = SourceDesk(
+            layout,
+            self.store,
+            config_lock=self._config_lock,
+            submit=self.jobs.submit,
+            schedule_ingest=self.schedule_ingest,
+            reindex_now=self.reindex_now,
+            now=self._now,
+        )
 
     @classmethod
     def open(cls, root: Path, *, jobs: JobRunner, **kwargs: Any) -> Minime:
@@ -278,46 +287,47 @@ class Minime:
         name: str | None = None,
         include: Sequence[str] = (),
         exclude: Sequence[str] = (),
+        reason: str = "",
+        profile: str = "",
     ) -> dict[str, Any]:
-        """Register a folder (read-only) and start mirroring it in the background.
+        """Register a folder (read-only) as a versioned change and start mirroring it.
 
         Args:
             folder: The folder to mirror; ``~`` is expanded.
             name: Source name; derived from the folder name when omitted.
             include: Glob patterns of which at least one must match, if any are given.
             exclude: Glob patterns of which none may match.
+            reason: Why it is added; a default is used when blank.
+            profile: Client profile making the change.
 
         Returns:
-            The new source and whether its ingest was queued.
+            The change id, the new source and whether its ingest was queued.
         """
-        with self._config_lock:
-            config = self.load_config()
-            source = build_source(
-                Path(folder),
-                layout=self.layout,
-                taken_names={existing.name for existing in config.sources},
-                name=name,
-                include=include,
-                exclude=exclude,
-            )
-            write_config(add_source(config, source), layout=self.layout)
-        queued = self.schedule_ingest(source.name)
-        return {"name": source.name, "path": str(source.path), **queued}
+        return self.sources.register(
+            folder,
+            name=name,
+            include=include,
+            exclude=exclude,
+            reason=reason.strip() or f"add_source({folder!r}) requested",
+            profile=profile,
+        )
 
-    def remove_source(self, name: str) -> dict[str, Any]:
-        """Stop mirroring a source and delete its mirror copies (never the originals).
+    def remove_source(self, name: str, *, reason: str = "", profile: str = "") -> dict[str, Any]:
+        """Stop mirroring a source as a versioned change (``revert`` adds it back).
+
+        Its mirror copies are deleted by a background job; the originals never.
 
         Args:
             name: Source name.
+            reason: Why it is removed; a default is used when blank.
+            profile: Client profile making the change.
 
         Returns:
-            What was removed.
+            The change id and what was removed.
         """
-        with self._config_lock:
-            write_config(remove_source(self.load_config(), name), layout=self.layout)
-            forget_source(self.layout, name)
-        self.schedule_reindex()
-        return {"removed": name, "originals_touched": False}
+        return self.sources.unregister(
+            name, reason=reason.strip() or f"remove_source({name!r}) requested", profile=profile
+        )
 
     # --- notes and versioning ---------------------------------------------------
 
@@ -429,11 +439,12 @@ class Minime:
             profile: Client profile asking.
 
         Returns:
-            The new change.
+            The new change, plus ``sources`` when it re-added or removed a source.
         """
         change = self.store.revert(change_id, reason=reason, profile=profile)
+        applied = self.sources.apply_reverted_records(change)
         self.schedule_reindex()
-        return asdict(change)
+        return {**asdict(change), **({"sources": applied} if applied else {})}
 
     def revert_many(
         self, change_ids: Sequence[str], *, reason: str = "", profile: str
@@ -446,11 +457,12 @@ class Minime:
             profile: Client profile asking.
 
         Returns:
-            The new change.
+            The new change, plus ``sources`` when it re-added or removed a source.
         """
         change = self.store.revert_many(change_ids, reason=reason, profile=profile)
+        applied = self.sources.apply_reverted_records(change)
         self.schedule_reindex()
-        return asdict(change)
+        return {**asdict(change), **({"sources": applied} if applied else {})}
 
     def list_documents(
         self,

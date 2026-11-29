@@ -78,6 +78,7 @@ def test_add_source_registers_and_ingests_then_remove_cleans_up(tmp_path: Path) 
     removed = service.remove_source("docs")
 
     assert added == {
+        "change_id": added["change_id"],
         "name": "docs",
         "path": str(folder.resolve()),
         "job": "ingest:docs",
@@ -85,7 +86,11 @@ def test_add_source_registers_and_ingests_then_remove_cleans_up(tmp_path: Path) 
     }
     assert listed[0]["files"] == 1
     assert listed[0]["by_status"] == {"ok": 1}
-    assert removed == {"removed": "docs", "originals_touched": False}
+    assert removed == {
+        "change_id": removed["change_id"],
+        "removed": "docs",
+        "originals_touched": False,
+    }
     assert service.load_config().sources == ()
     assert not (service.layout.mirror / "docs").exists()
     assert (folder / "a.txt").read_text(encoding="utf-8") == "Alpha"

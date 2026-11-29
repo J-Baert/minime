@@ -38,7 +38,8 @@ minime is the user's personal knowledge layer, running on their own machine.
 notes ('notes') and skills ('skills'). Use mode 'hybrid' by default, 'keyword' for exact \
 names or codes. Then call get with a result's uri to read the whole document.
 - Sources: when the user asks to index a folder, call add_source with its path. minime \
-only ever reads source folders; it never changes, moves or deletes the user's files.
+only ever reads source folders; it never changes, moves or deletes the user's files. \
+add_source and remove_source return a change_id; revert undoes them.
 - Notes: add_note / edit_note / delete_note write knowledge notes. Always give a short \
 reason, and pass sources (the qmd://mirror/... uris you used) when a note comes from \
 documents. Every write returns a change_id; history lists changes, revert(change_id) undoes \
@@ -72,7 +73,7 @@ def build_mcp_server(service: Minime, *, profile: str) -> MCPServer:
         name=SERVER_NAME, instructions=INSTRUCTIONS, version=version("minime")
     )
     _register_knowledge_tools(server, service, profile=profile)
-    _register_source_tools(server, service)
+    _register_source_tools(server, service, profile=profile)
     _register_note_tools(server, service, profile=profile)
     _register_skill_tools(server, service, profile=profile)
     _register_agent_tools(server, service, profile=profile)
@@ -212,12 +213,13 @@ def _register_knowledge_tools(server: MCPServer, service: Minime, *, profile: st
         return service.schedule_reindex()
 
 
-def _register_source_tools(server: MCPServer, service: Minime) -> None:
+def _register_source_tools(server: MCPServer, service: Minime, *, profile: str) -> None:
     """Register ``add_source``, ``remove_source`` and ``list_sources``.
 
     Args:
         server: The MCP server.
         service: The minime front door.
+        profile: Client profile, recorded on source changes.
     """
 
     @_tool(server)
@@ -226,6 +228,7 @@ def _register_source_tools(server: MCPServer, service: Minime) -> None:
         name: str | None = None,
         include: list[str] | None = None,
         exclude: list[str] | None = None,
+        reason: str = "",
     ) -> dict[str, Any]:
         """Index a folder: register it (read-only) and start mirroring it in the background.
 
@@ -234,23 +237,33 @@ def _register_source_tools(server: MCPServer, service: Minime) -> None:
             name: Optional short name; derived from the folder name otherwise.
             include: Optional glob patterns, e.g. ['*.pdf', 'Projects/**'].
             exclude: Optional glob patterns to skip, e.g. ['archive/**'].
+            reason: Optional: why it is added (shown in history).
 
         Returns:
-            The new source's name and path, and the queued ingest job.
+            change_id (revert removes the source again), the source's name and path,
+            and the queued ingest job.
         """
-        return service.add_source(folder, name=name, include=include or (), exclude=exclude or ())
+        return service.add_source(
+            folder,
+            name=name,
+            include=include or (),
+            exclude=exclude or (),
+            reason=reason,
+            profile=profile,
+        )
 
     @_tool(server)
-    def remove_source(name: str) -> dict[str, Any]:
+    def remove_source(name: str, reason: str = "") -> dict[str, Any]:
         """Stop indexing a source and delete its mirror copies. Original files are untouched.
 
         Args:
             name: Source name, from list_sources.
+            reason: Optional: why it is removed (shown in history).
 
         Returns:
-            What was removed.
+            change_id (revert adds the source back and mirrors it again) and what was removed.
         """
-        return service.remove_source(name)
+        return service.remove_source(name, reason=reason, profile=profile)
 
     @_tool(server)
     def list_sources() -> dict[str, Any]:

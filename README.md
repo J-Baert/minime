@@ -12,7 +12,8 @@
 - **Everything runs on your machine.** Conversion, the search index and the search models are all local. After a one-time model download, search works offline.
 - **Your files are read-only.** minime never changes, moves or deletes anything in the folders you index. It only writes inside its own data folder (`~/minime`).
 - **Nothing goes to an external service unless you switch it on.** Services such as audio transcription are off by default. When one is on, it shows in `minime status` and every call is logged.
-- **Only programs on your Mac can reach it.** The server listens on `127.0.0.1`, never on the network.
+- **Only programs on your Mac can reach it.** The server listens on `127.0.0.1`, never on the network. The search engine has no port at all: only minime talks to it.
+- **Only you can read the data folder.** minime keeps `~/minime` readable by your user only.
 
 What your AI client (e.g. Claude) does with what it reads through minime is up to that client.
 
@@ -164,7 +165,7 @@ Ask Claude to *"create a minime agent that reviews contracts"* to add one; it is
 
 ### Undo
 
-Every write by an agent (to notes, skills or agents) is one git commit in `~/minime/store`, with a change id.
+Every write by an agent (to notes, skills, agents or sources) is one git commit in `~/minime/store`, with a change id. Undoing a source removal adds the folder back and mirrors it again.
 
 ```sh
 minime history            # recent changes: id, who (agent/user), when, why
@@ -232,7 +233,8 @@ Supported files: `.pdf .docx .pptx .xlsx .xls .msg .eml .epub .ipynb .txt .md .j
 ├── store/         git repository
 │   ├── notes/     knowledge notes (markdown)
 │   ├── skills/    skills and routines (SKILL.md folders)
-│   └── agents/    subagent definitions (<name>.md, Claude Code format)
+│   ├── agents/    subagent definitions (<name>.md, Claude Code format)
+│   └── sources/   a log of source changes made through minime (for undo)
 └── state/         search index, manifest, logs, external-calls.log
 ```
 
