@@ -14,6 +14,7 @@ from pathlib import Path
 import pytest
 
 from minime import cli
+from minime.docindex.store import DocIndex
 from minime.jobs import JobRunner
 from minime.service import Minime
 
@@ -186,7 +187,8 @@ def test_source_add_ingest_list_remove_flow(
     assert "Mijn-Docs: 2 converted (1 ok, 1 skipped)" in out_before_remove
     assert "skipped  song.mp3: audio is only converted" in out_before_remove
     assert f"Mijn-Docs\t{folder.resolve()}" in out_before_remove
-    assert not (root / "mirror" / "Mijn-Docs").exists()
+    assert not (root / "mirror").exists()
+    assert DocIndex(root / "state" / "docindex.sqlite", root=root / "state").records() == ()
     assert (folder / "a.txt").read_text(encoding="utf-8") == "Alpha"
 
 
@@ -220,7 +222,7 @@ def test_ingest_with_unsupported_external_service_exits_with_error(
 
     assert code == cli.EXIT_ERROR
     assert "external_services.llm_image_description is on" in capsys.readouterr().err
-    assert not (root / "mirror" / "Mijn-Docs").exists()
+    assert not (root / "mirror").exists()
 
 
 def test_history_and_revert_commands_undo_an_agent_change(

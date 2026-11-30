@@ -1,4 +1,4 @@
-"""Decide which files in a source folder minime mirrors: hidden-file rules plus glob patterns."""
+"""Decide which files in a source folder minime indexes: hidden-file rules plus glob patterns."""
 
 from __future__ import annotations
 
@@ -16,7 +16,7 @@ def is_selected(
     include: Sequence[str] = (),
     exclude: Sequence[str] = (),
 ) -> bool:
-    """Return whether a file inside a source folder should be mirrored.
+    """Return whether a file inside a source folder should be indexed.
 
     A file is skipped when any part of its path is hidden (starts with ``.``), when
     it is an Office lock file (``~$...``), when its extension is not supported, when
@@ -30,7 +30,7 @@ def is_selected(
         exclude: Glob patterns of which none may match.
 
     Returns:
-        Whether the file is mirrored.
+        Whether the file is indexed.
     """
     if is_hidden(rel_path) or rel_path.name.startswith(_OFFICE_LOCK_PREFIX):
         return False

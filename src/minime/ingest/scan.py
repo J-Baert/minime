@@ -1,4 +1,4 @@
-"""Walk a source folder read-only: list the files to mirror and hash them on demand."""
+"""Walk a source folder read-only: list the files to index and hash them on demand."""
 
 from __future__ import annotations
 
@@ -24,7 +24,7 @@ def scan_source(
     exclude: Sequence[str] = (),
     skip_dirs: frozenset[Path] = frozenset(),
 ) -> tuple[SourceFile, ...]:
-    """List the files in a source folder that minime mirrors.
+    """List the files in a source folder that minime indexes.
 
     Symlinks are neither followed nor listed, hidden folders are not entered, and
     folders in ``skip_dirs`` (the minime data folder, when a source contains it)
@@ -88,7 +88,7 @@ def _inspect_file(
     include: Sequence[str],
     exclude: Sequence[str],
 ) -> SourceFile | None:
-    """Return a ``SourceFile`` for one directory entry, or ``None`` if it is not mirrored.
+    """Return a ``SourceFile`` for one directory entry, or ``None`` if it is not indexed.
 
     Args:
         path: Absolute path of the entry.

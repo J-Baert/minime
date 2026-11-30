@@ -9,7 +9,7 @@ from typing import Any
 
 import pytest
 
-from helpers import build_service
+from helpers import FakeEmbedder, build_service
 from minime.config import SyncSettings
 from minime.jobs import JobRunner
 from minime.paths import DataLayout, build_layout
@@ -250,10 +250,15 @@ def _wait_for(condition: Callable[[], bool], *, timeout_s: float = 15.0) -> bool
 
 
 @pytest.mark.slow
-def test_real_watcher_mirrors_new_file_and_commits_hand_edit(tmp_path: Path) -> None:
+def test_real_watcher_indexes_new_file_and_commits_hand_edit(tmp_path: Path) -> None:
     service = build_service(tmp_path)
     jobs = JobRunner()
-    service = Minime(service.layout, jobs=jobs, model_cache_dir=tmp_path / "models")
+    service = Minime(
+        service.layout,
+        jobs=jobs,
+        model_cache_dir=tmp_path / "models",
+        build_embedder=lambda model, path: FakeEmbedder(),
+    )
     docs = tmp_path / "docs"
     docs.mkdir()
     service.add_source(str(docs))
@@ -272,11 +277,11 @@ def test_real_watcher_mirrors_new_file_and_commits_hand_edit(tmp_path: Path) -> 
         (docs / "fresh.txt").write_text("Nieuw bestand", encoding="utf-8")
         (service.layout.notes / "typed.md").write_text("# Typed\n", encoding="utf-8")
 
-        mirrored = _wait_for(lambda: (service.layout.mirror / "docs" / "fresh.txt.md").is_file())
+        indexed = _wait_for(lambda: service.index.record("docs", "fresh.txt") is not None)
         committed = _wait_for(lambda: any(c["author"] == "user" for c in service.history()))
     finally:
         manager.stop()
         jobs.stop()
 
-    assert mirrored
+    assert indexed
     assert committed

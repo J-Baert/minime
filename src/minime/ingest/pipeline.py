@@ -1,37 +1,42 @@
-"""Ingest orchestration: scan each source, convert what changed, keep the mirror in sync.
+"""Ingest orchestration: scan each source, convert what changed, keep the index in sync.
 
 This is the front door of the ingest package. Per source it runs:
 
-1. scan the folder (read-only) and plan against the manifest;
-2. forget deleted files (mirror document and manifest entry);
-3. hash the candidates; convert the ones that really changed and write their
-   mirror documents; log every external call;
-4. sweep mirror files that no manifest entry accounts for;
-5. save the manifest, so an interrupted run keeps its progress.
+1. scan the folder (read-only) and plan against the document index;
+2. forget deleted files;
+3. hash the candidates; convert the ones that really changed, in memory, and
+   index them: chunk offsets, keyword index and vectors. **No text is stored**;
+   the conversion is dropped once the document is indexed. Every external call
+   is logged.
 
-Sources that disappeared from the config lose their mirror folder. A source
-folder that is missing (e.g. an unmounted drive) is reported and left alone.
+Sources that disappeared from the config lose their entries. A source folder
+that is missing (e.g. an unmounted drive) is reported and left alone.
+
+Before phase 9 minime kept converted copies in ``mirror/`` and a
+``state/manifest.json``; ``remove_legacy_copies`` deletes both.
 """
 
 from __future__ import annotations
 
 import logging
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath
 from typing import Literal
 
 from minime.config import Config, Source
-from minime.errors import SourceError
+from minime.docindex.chunking import split_spans
+from minime.docindex.embedder import Embedder
+from minime.docindex.live import LiveReader
+from minime.docindex.store import DocIndex, DocRecord, build_name_terms
+from minime.errors import DocumentNotFoundError, SourceError
 from minime.external_log import log_external_call
-from minime.ingest.convert import CONVERTER_ID, SUPPORTED_EXTENSIONS, Converter
-from minime.ingest.manifest import Manifest, ManifestEntry, load_manifest, save_manifest
-from minime.ingest.mirror import MirrorDocument, build_mirror_rel_path, render_mirror_document
+from minime.ingest.convert import SUPPORTED_EXTENSIONS, Conversion, Converter
 from minime.ingest.plan import plan_source
 from minime.ingest.scan import hash_file, scan_source
 from minime.ingest.vocabulary import ConversionStatus, SourceFile
-from minime.paths import DataLayout, delete_inside, prune_empty_parents, write_text_inside
+from minime.paths import DataLayout, delete_inside
 from minime.sources import check_source_location
 
 logger = logging.getLogger(__name__)
@@ -41,12 +46,12 @@ FileAction = Literal["converted", "refreshed", "deleted"]
 
 @dataclass(frozen=True, slots=True)
 class FileOutcome:
-    """Something an ingest run did to one file's mirror.
+    """Something an ingest run did to one file's index entry.
 
     Attributes:
         rel_path: Path of the file relative to its source folder.
-        action: ``converted`` (mirror rewritten), ``refreshed`` (touched but
-            identical; only the manifest changed) or ``deleted`` (mirror removed).
+        action: ``converted`` (indexed again), ``refreshed`` (touched but identical;
+            only size and mtime were updated) or ``deleted`` (entry removed).
         status: Conversion status, for ``converted`` outcomes.
         note: Why a conversion was skipped or failed.
     """
@@ -66,14 +71,12 @@ class SourceReport:
         available: Whether the source folder was found.
         n_unchanged: Files skipped because nothing changed.
         outcomes: Everything that did change.
-        n_swept: Stray mirror files removed.
     """
 
     name: str
     available: bool
     n_unchanged: int = 0
     outcomes: tuple[FileOutcome, ...] = ()
-    n_swept: int = 0
 
     def count(self, action: FileAction, status: ConversionStatus | None = None) -> int:
         """Count outcomes with an action and, optionally, a conversion status.
@@ -98,31 +101,57 @@ class IngestReport:
 
     Attributes:
         sources: One report per ingested source, in config order.
-        removed_sources: Sources dropped from the config whose mirror was removed.
+        removed_sources: Sources dropped from the config whose entries were removed.
     """
 
     sources: tuple[SourceReport, ...] = ()
     removed_sources: tuple[str, ...] = field(default=())
 
 
+@dataclass(frozen=True, slots=True)
+class _Context:
+    """What every file of one run needs.
+
+    Attributes:
+        layout: The data folder.
+        index: The document index.
+        converter: The converter.
+        embedder: Makes vectors; ``None`` when the model is missing.
+        force: Convert every file again.
+        now: Returns the current aware time.
+    """
+
+    layout: DataLayout
+    index: DocIndex
+    converter: Converter
+    embedder: Embedder | None
+    force: bool
+    now: Callable[[], datetime]
+
+
 def run_ingest(
     layout: DataLayout,
     config: Config,
     *,
+    index: DocIndex,
     only: Sequence[str] = (),
     force: bool = False,
     clock: Callable[[], datetime] | None = None,
     converter: Converter | None = None,
+    embedder: Embedder | None = None,
 ) -> IngestReport:
-    """Bring the mirror in line with the configured sources.
+    """Bring the document index in line with the configured sources.
 
     Args:
         layout: The data folder.
         config: The parsed config.
+        index: The document index.
         only: Names of the sources to ingest; all sources when empty.
         force: Convert every file again, even when nothing changed.
         clock: Returns the current aware time; defaults to UTC now.
         converter: Converter to use; built from ``config.external_services`` if omitted.
+        embedder: Makes vectors for new documents; without one they are indexed
+            for keyword search only and embedded later (``embed_pending``).
 
     Returns:
         A report of everything that changed.
@@ -131,53 +160,95 @@ def run_ingest(
         SourceError: If ``only`` names an unknown source, or a source lies inside
             the data folder.
         ExternalServiceError: If a switched-on external service cannot be used.
-        ManifestError: If the manifest is unreadable.
     """
-    now = clock or _utc_now
     selected = _select_sources(config, only)
-    converter = converter or Converter(config.external_services)
-    manifest = load_manifest(layout.manifest_file)
-
-    # Phase 1: forget sources that are no longer configured.
-    manifest, removed = _remove_unconfigured_sources(layout, manifest, config)
-
-    # Phase 2: ingest each selected source, saving progress after each one.
-    reports = []
-    for source in selected:
-        report, entries = _ingest_source(
-            layout,
-            source,
-            manifest.sources.get(source.name, {}),
-            converter=converter,
-            force=force,
-            now=now,
-        )
-        manifest = manifest.with_source(source.name, entries)
-        save_manifest(manifest, layout=layout)
-        reports.append(report)
-    if removed and not selected:
-        save_manifest(manifest, layout=layout)
-    return IngestReport(sources=tuple(reports), removed_sources=removed)
+    context = _Context(
+        layout=layout,
+        index=index,
+        converter=converter or Converter(config.external_services),
+        embedder=embedder,
+        force=force,
+        now=clock or _utc_now,
+    )
+    remove_legacy_copies(layout)
+    configured = {source.name for source in config.sources}
+    removed = tuple(name for name in index.source_names() if name not in configured)
+    for name in removed:
+        logger.info("Source %s removed from config; deleting its index entries", name)
+        index.delete_source(name)
+    reports = tuple(_ingest_source(context, source) for source in selected)
+    return IngestReport(sources=reports, removed_sources=removed)
 
 
-def forget_source(layout: DataLayout, name: str) -> bool:
-    """Remove one source's mirror folder and manifest entries.
+def forget_source(index: DocIndex, name: str) -> bool:
+    """Remove one source's index entries.
 
     Args:
-        layout: The data folder.
+        index: The document index.
         name: Source name.
 
     Returns:
-        Whether a mirror folder was deleted.
-
-    Raises:
-        ManifestError: If the manifest is unreadable.
+        Whether it had entries.
     """
-    manifest = load_manifest(layout.manifest_file)
-    deleted = delete_inside(layout.mirror / name, root=layout.mirror)
-    if name in manifest.sources:
-        save_manifest(manifest.without_source(name), layout=layout)
+    return index.delete_source(name) > 0
+
+
+def remove_legacy_copies(layout: DataLayout) -> bool:
+    """Delete the converted copies and manifest kept before phase 9.
+
+    Args:
+        layout: The data folder.
+
+    Returns:
+        Whether anything was deleted.
+    """
+    deleted = delete_inside(layout.mirror, root=layout.root)
+    deleted = delete_inside(layout.manifest_file, root=layout.state) or deleted
+    if deleted:
+        logger.info("Deleted the legacy mirror copies; the originals are read live now")
     return deleted
+
+
+def embed_pending(
+    index: DocIndex,
+    *,
+    folders: Mapping[str, Path],
+    reader: LiveReader,
+    embedder: Embedder,
+) -> int:
+    """Make vectors for documents indexed without them (or with another model).
+
+    Each original is converted again, in memory; one that changed since indexing
+    is left for the next ingest.
+
+    Args:
+        index: The document index.
+        folders: Source folders by name.
+        reader: Converts originals.
+        embedder: Makes the vectors.
+
+    Returns:
+        How many documents were embedded.
+    """
+    done = 0
+    for record in index.needs_embedding(embedder.model):
+        folder = folders.get(record.source)
+        if folder is None:
+            continue
+        try:
+            live = reader.read(folder / record.rel_path, rel_path=record.rel_path)
+        except DocumentNotFoundError:
+            continue
+        if (live.size, live.mtime_ns) != (record.size, record.mtime_ns):
+            continue
+        spans = [span for _, span in index.spans(record.source, record.rel_path)]
+        body = live.conversion.body
+        vectors = embedder.embed_documents(
+            [body[s.start : s.end] for s in spans], title=PurePosixPath(record.rel_path).name
+        )
+        if index.set_vectors(record.source, record.rel_path, model=embedder.model, vectors=vectors):
+            done += 1
+    return done
 
 
 def _select_sources(config: Config, only: Sequence[str]) -> tuple[Source, ...]:
@@ -202,275 +273,189 @@ def _select_sources(config: Config, only: Sequence[str]) -> tuple[Source, ...]:
     return tuple(source for source in config.sources if source.name in only)
 
 
-def _remove_unconfigured_sources(
-    layout: DataLayout, manifest: Manifest, config: Config
-) -> tuple[Manifest, tuple[str, ...]]:
-    """Delete the mirror folders of sources that are no longer in the config.
-
-    Args:
-        layout: The data folder.
-        manifest: The current manifest.
-        config: The parsed config.
-
-    Returns:
-        The manifest without those sources, and their names.
-    """
-    configured = {source.name for source in config.sources}
-    on_disk = (
-        {path.name for path in layout.mirror.iterdir() if path.is_dir()}
-        if layout.mirror.is_dir()
-        else set()
-    )
-    removed = tuple(sorted((set(manifest.sources) | on_disk) - configured))
-    for name in removed:
-        logger.info("Source %s removed from config; deleting its mirror", name)
-        delete_inside(layout.mirror / name, root=layout.mirror)
-        manifest = manifest.without_source(name)
-    return manifest, removed
-
-
-def _ingest_source(
-    layout: DataLayout,
-    source: Source,
-    entries: dict[str, ManifestEntry],
-    *,
-    converter: Converter,
-    force: bool,
-    now: Callable[[], datetime],
-) -> tuple[SourceReport, dict[str, ManifestEntry]]:
+def _ingest_source(context: _Context, source: Source) -> SourceReport:
     """Ingest one source folder.
 
     Args:
-        layout: The data folder.
+        context: The run's shared settings.
         source: The source to ingest.
-        entries: Its current manifest entries.
-        converter: The converter.
-        force: Convert every file again.
-        now: Returns the current aware time.
 
     Returns:
-        The source's report and its new manifest entries.
+        The source's report.
     """
     folder = source.path.expanduser().resolve()
-    check_source_location(folder, layout=layout)
+    check_source_location(folder, layout=context.layout)
     if not folder.is_dir():
-        logger.warning(
-            "Source %s unavailable: %s is not a folder; mirror kept", source.name, folder
-        )
-        return SourceReport(name=source.name, available=False), entries
+        logger.warning("Source %s unavailable: %s is not a folder; index kept", source.name, folder)
+        return SourceReport(name=source.name, available=False)
 
     files = scan_source(
         folder,
         extensions=SUPPORTED_EXTENSIONS,
         include=source.include,
         exclude=source.exclude,
-        skip_dirs=frozenset({layout.root}),
+        skip_dirs=frozenset({context.layout.root}),
     )
-    plan = plan_source(files, entries, build_fingerprint=converter.build_fingerprint, force=force)
-    new_entries = dict(entries)
+    records = {record.rel_path: record for record in context.index.records(source.name)}
+    plan = plan_source(
+        files, records, build_fingerprint=context.converter.build_fingerprint, force=context.force
+    )
     outcomes: list[FileOutcome] = []
-
     for key in plan.deleted:
-        _delete_mirror_document(layout, new_entries.pop(key).mirror_path)
+        context.index.delete(source.name, key)
         outcomes.append(FileOutcome(rel_path=key, action="deleted"))
-
     for source_file in plan.candidates:
-        outcome, entry = _process_candidate(
-            layout,
-            source,
-            source_file,
-            new_entries.get(source_file.rel_path.as_posix()),
-            converter=converter,
-            force=force,
-            now=now,
-        )
-        if entry is None:
-            new_entries.pop(source_file.rel_path.as_posix(), None)
-        else:
-            new_entries[source_file.rel_path.as_posix()] = entry
-        outcomes.append(outcome)
+        record = records.get(source_file.rel_path.as_posix())
+        outcomes.append(_process_candidate(context, source, source_file, record))
 
-    n_swept = _sweep_stray_mirror_files(layout, source.name, new_entries)
     report = SourceReport(
         name=source.name,
         available=True,
         n_unchanged=len(plan.unchanged),
         outcomes=tuple(outcomes),
-        n_swept=n_swept,
     )
     logger.info(
-        "Source %s ingested: converted=%d refreshed=%d deleted=%d unchanged=%d swept=%d",
+        "Source %s ingested: converted=%d refreshed=%d deleted=%d unchanged=%d",
         source.name,
         report.count("converted"),
         report.count("refreshed"),
         report.count("deleted"),
         report.n_unchanged,
-        n_swept,
     )
-    return report, new_entries
+    return report
 
 
 def _process_candidate(
-    layout: DataLayout,
-    source: Source,
-    source_file: SourceFile,
-    entry: ManifestEntry | None,
-    *,
-    converter: Converter,
-    force: bool,
-    now: Callable[[], datetime],
-) -> tuple[FileOutcome, ManifestEntry | None]:
-    """Hash a candidate file and convert it if its content or fingerprint changed.
+    context: _Context, source: Source, source_file: SourceFile, record: DocRecord | None
+) -> FileOutcome:
+    """Hash a candidate file and index it again if its content or fingerprint changed.
 
     Args:
-        layout: The data folder.
+        context: The run's shared settings.
         source: The file's source.
         source_file: The scanned file.
-        entry: Its manifest entry, if it has one.
-        converter: The converter.
-        force: Convert even when nothing changed.
-        now: Returns the current aware time.
+        record: Its index record, if it has one.
 
     Returns:
-        The outcome and the file's new manifest entry (``None`` if it vanished).
+        The outcome.
     """
     key = source_file.rel_path.as_posix()
     try:
         source_hash = hash_file(source_file.abs_path)
     except OSError as exc:
         logger.warning("Source %s file %s unreadable: %s", source.name, key, exc)
-        if entry is not None:
-            _delete_mirror_document(layout, entry.mirror_path)
-        return FileOutcome(rel_path=key, action="deleted", note=str(exc)), None
-    fingerprint = converter.build_fingerprint(source_file.rel_path)
+        context.index.delete(source.name, key)
+        return FileOutcome(rel_path=key, action="deleted", note=str(exc))
+    fingerprint = context.converter.build_fingerprint(source_file.rel_path)
     if (
-        not force
-        and entry is not None
-        and entry.source_hash == source_hash
-        and entry.fingerprint == fingerprint
+        not context.force
+        and record is not None
+        and record.source_hash == source_hash
+        and record.fingerprint == fingerprint
     ):
-        refreshed = entry.model_copy(
-            update={"size": source_file.size, "mtime_ns": source_file.mtime_ns}
+        context.index.refresh_stat(
+            source.name, key, size=source_file.size, mtime_ns=source_file.mtime_ns
         )
-        return FileOutcome(rel_path=key, action="refreshed"), refreshed
-    return _convert_and_write(
-        layout,
-        source,
-        source_file,
-        source_hash=source_hash,
-        fingerprint=fingerprint,
-        converter=converter,
-        now=now,
+        return FileOutcome(rel_path=key, action="refreshed")
+    return _convert_and_index(
+        context, source, source_file, source_hash=source_hash, fingerprint=fingerprint
     )
 
 
-def _convert_and_write(
-    layout: DataLayout,
+def _convert_and_index(
+    context: _Context,
     source: Source,
     source_file: SourceFile,
     *,
     source_hash: str,
     fingerprint: str,
-    converter: Converter,
-    now: Callable[[], datetime],
-) -> tuple[FileOutcome, ManifestEntry]:
-    """Convert one file, write its mirror document and log any external call.
+) -> FileOutcome:
+    """Convert one file in memory, index it and log any external call.
 
     Args:
-        layout: The data folder.
+        context: The run's shared settings.
         source: The file's source.
         source_file: The scanned file.
         source_hash: Hash of the file's bytes.
         fingerprint: Current conversion fingerprint for the file.
-        converter: The converter.
-        now: Returns the current aware time.
 
     Returns:
-        The outcome and the file's new manifest entry.
+        The outcome.
     """
-    started_at = now()
-    conversion = converter.convert(
+    started_at = context.now()
+    conversion = context.converter.convert(
         source_file.abs_path, rel_path=source_file.rel_path, size=source_file.size
     )
     for service in conversion.external_services:
-        log_external_call(layout, service=service, subject=str(source_file.abs_path), at=started_at)
-    mirror_rel = build_mirror_rel_path(source.name, source_file.rel_path)
-    document = MirrorDocument(
-        source=source.name,
-        source_path=str(source_file.abs_path),
-        rel_path=source_file.rel_path,
+        log_external_call(
+            context.layout, service=service, subject=str(source_file.abs_path), at=started_at
+        )
+    _index_conversion(
+        context,
+        source.name,
+        source_file,
+        conversion,
         source_hash=source_hash,
-        source_size=source_file.size,
-        source_mtime=datetime.fromtimestamp(source_file.mtime_ns / 1e9, tz=UTC),
-        converted_at=started_at,
-        converter=CONVERTER_ID,
-        status=conversion.status,
-        title=conversion.title,
-        body=conversion.body,
-        external_services=conversion.external_services,
-        note=conversion.note,
-    )
-    write_text_inside(
-        layout.mirror / Path(mirror_rel), render_mirror_document(document), root=layout.mirror
-    )
-    entry = ManifestEntry(
-        source_hash=source_hash,
-        size=source_file.size,
-        mtime_ns=source_file.mtime_ns,
         fingerprint=fingerprint,
-        status=conversion.status,
-        mirror_path=mirror_rel.as_posix(),
         converted_at=started_at,
-        external_services=conversion.external_services,
     )
-    outcome = FileOutcome(
+    return FileOutcome(
         rel_path=source_file.rel_path.as_posix(),
         action="converted",
         status=conversion.status,
         note=conversion.note,
     )
-    return outcome, entry
 
 
-def _delete_mirror_document(layout: DataLayout, mirror_path: str) -> None:
-    """Delete one mirror document and any folders that become empty.
-
-    Args:
-        layout: The data folder.
-        mirror_path: The document's POSIX path relative to ``mirror/``.
-    """
-    target = layout.mirror / Path(PurePosixPath(mirror_path))
-    delete_inside(target, root=layout.mirror)
-    prune_empty_parents(target, root=layout.mirror)
-
-
-def _sweep_stray_mirror_files(
-    layout: DataLayout, source_name: str, entries: dict[str, ManifestEntry]
-) -> int:
-    """Delete files in a source's mirror folder that no manifest entry accounts for.
-
-    They are left over from a lost manifest or an interrupted write; the mirror
-    is minime's own and can always be rebuilt.
+def _index_conversion(
+    context: _Context,
+    source: str,
+    source_file: SourceFile,
+    conversion: Conversion,
+    *,
+    source_hash: str,
+    fingerprint: str,
+    converted_at: datetime,
+) -> None:
+    """Chunk, embed and index one conversion; the text itself is not kept.
 
     Args:
-        layout: The data folder.
-        source_name: The source whose mirror folder to sweep.
-        entries: The source's manifest entries after this run.
-
-    Returns:
-        How many files were deleted.
+        context: The run's shared settings.
+        source: Source name.
+        source_file: The scanned file.
+        conversion: The conversion.
+        source_hash: Hash of the file's bytes.
+        fingerprint: Conversion fingerprint.
+        converted_at: When the conversion started.
     """
-    folder = layout.mirror / source_name
-    if not folder.is_dir():
-        return 0
-    expected = {entry.mirror_path for entry in entries.values()}
-    n_swept = 0
-    for path in sorted(folder.rglob("*")):
-        if path.is_dir() or path.relative_to(layout.mirror).as_posix() in expected:
-            continue
-        _delete_mirror_document(layout, path.relative_to(layout.mirror).as_posix())
-        n_swept += 1
-    return n_swept
+    spans = split_spans(conversion.body) if conversion.status == "ok" else ()
+    vectors = None
+    embed_model = ""
+    if context.embedder is not None and spans:
+        embed_model = context.embedder.model
+        vectors = context.embedder.embed_documents(
+            [conversion.body[s.start : s.end] for s in spans], title=source_file.rel_path.name
+        )
+    record = DocRecord(
+        source=source,
+        rel_path=source_file.rel_path.as_posix(),
+        source_hash=source_hash,
+        size=source_file.size,
+        mtime_ns=source_file.mtime_ns,
+        fingerprint=fingerprint,
+        status=conversion.status,
+        converted_at=converted_at,
+        note=conversion.note,
+        external_services=conversion.external_services,
+        embed_model=embed_model,
+    )
+    context.index.put(
+        record,
+        name=build_name_terms(record.rel_path, conversion.title),
+        text=conversion.body,
+        spans=spans,
+        vectors=vectors,
+    )
 
 
 def _utc_now() -> datetime:

@@ -178,7 +178,7 @@ def _check_data_folder(root: Path) -> Check:
     return Check(
         "data folder",
         "warn",
-        f"{root} has mode {mode}: other users of this Mac can read your mirror, notes and logs.",
+        f"{root} has mode {mode}: other users of this Mac can read your notes, index and logs.",
         f"Run `chmod 700 {root}` (or `minime init`, which repairs it).",
     )
 
@@ -201,7 +201,7 @@ def _check_cloud(root: Path, *, home: Path) -> Check:
     return Check(
         "cloud sync",
         "warn",
-        f"The data folder is synced by {provider}: notes, mirror and index leave this machine.",
+        f"The data folder is synced by {provider}: notes and index leave this machine.",
         "Move it: run `minime init --root <local folder>` and add the sources again.",
     )
 

@@ -1,6 +1,6 @@
 ---
 name: minime-researcher
-description: Looks up what the user's own knowledge layer (minime) knows about a question - their mirrored documents, notes and skills - and returns a short, sourced answer. Use it for questions about the user's own work, clients, projects, documents or earlier decisions, so the searching and reading stays out of the main conversation. Read-only.
+description: Looks up what the user's own knowledge layer (minime) knows about a question - their source documents, notes and skills - and returns a short, sourced answer. Use it for questions about the user's own work, clients, projects, documents or earlier decisions, so the searching and reading stays out of the main conversation. Read-only.
 tools: mcp__minime__search, mcp__minime__get, mcp__minime__multi_get, mcp__minime__list_notes, mcp__minime__list_documents
 tags: [research, minime]
 ---

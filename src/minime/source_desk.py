@@ -5,13 +5,13 @@ So every add or remove an agent makes is also recorded in the store, as
 ``store/sources/<name>.yaml`` (written on add, deleted on remove), in one change
 with a ``change_id``. Reverting such a change brings the record back or removes
 it again, and ``apply_reverted_records`` then applies the same to ``config.yaml``:
-an undone removal re-adds the source and mirrors it again, an undone add removes
+an undone removal re-adds the source and indexes it again, an undone add removes
 it. A record is a log of what an agent did, not the configuration: editing one by
 hand changes nothing (edit ``config.yaml`` instead).
 
-Removing a source deletes its mirror copies and manifest entries. That runs as a
-job on the single job worker, so it can never interleave with an ingest that
-is already running (which could otherwise write the source's mirror back).
+Removing a source deletes its index entries. That runs as a job on the single
+job worker, so it can never interleave with an ingest that is already running
+(which could otherwise write the source's entries back).
 """
 
 from __future__ import annotations
@@ -28,7 +28,6 @@ import yaml
 from minime.config import Config, Source, load_config, write_config
 from minime.errors import SourceError
 from minime.gitstore import Change, GitStore
-from minime.ingest.pipeline import forget_source
 from minime.paths import DataLayout, delete_inside, write_text_inside
 from minime.sources import add_source, build_source, remove_source
 
@@ -53,6 +52,7 @@ class SourceDesk:
         submit: SubmitFn,
         schedule_ingest: Callable[[str], dict[str, Any]],
         reindex_now: Callable[[], str],
+        forget: Callable[[str], bool],
         now: Callable[[], datetime],
     ) -> None:
         """Bind the desk to a data folder.
@@ -64,6 +64,7 @@ class SourceDesk:
             submit: Queues a job on the job worker.
             schedule_ingest: Queues an ingest of one source.
             reindex_now: Refreshes the search index (run inside a job).
+            forget: Removes one source's index entries (run inside a job).
             now: Returns the current aware time (stamped on each record).
         """
         self._layout = layout
@@ -72,6 +73,7 @@ class SourceDesk:
         self._submit = submit
         self._schedule_ingest = schedule_ingest
         self._reindex_now = reindex_now
+        self._forget = forget
         self._now = now
 
     @property
@@ -96,7 +98,7 @@ class SourceDesk:
         """Register a folder (read-only) as one versioned change, and queue its ingest.
 
         Args:
-            folder: The folder to mirror; ``~`` is expanded.
+            folder: The folder to index; ``~`` is expanded.
             name: Source name; derived from the folder name when omitted.
             include: Glob patterns of which at least one must match, if any are given.
             exclude: Glob patterns of which none may match.
@@ -131,7 +133,7 @@ class SourceDesk:
         }
 
     def unregister(self, name: str, *, reason: str, profile: str) -> dict[str, Any]:
-        """Stop mirroring a source as one versioned change; its mirror is cleaned up by a job.
+        """Stop indexing a source as one versioned change; its entries are removed by a job.
 
         Args:
             name: Source name.
@@ -195,7 +197,7 @@ class SourceDesk:
             write_config(add_source(config, source), layout=self._layout)
         self._schedule_ingest(source.name)
         logger.info("Source %s restored by a revert", source.name)
-        return [f"source {source.name!r} added back; mirroring it again"]
+        return [f"source {source.name!r} added back; indexing it again"]
 
     def _drop(self, name: str) -> list[str]:
         """Remove a source from the config (after an undone add) and queue its cleanup.
@@ -213,10 +215,10 @@ class SourceDesk:
             write_config(remove_source(config, name), layout=self._layout)
         self._queue_forget(name)
         logger.info("Source %s removed by a revert", name)
-        return [f"source {name!r} removed; its mirror copies are deleted"]
+        return [f"source {name!r} removed; its index entries are deleted"]
 
     def _queue_forget(self, name: str) -> None:
-        """Queue deleting a removed source's mirror and manifest entries, then a reindex.
+        """Queue deleting a removed source's index entries, then a reindex.
 
         Args:
             name: Source name.
@@ -224,7 +226,7 @@ class SourceDesk:
         self._submit(f"forget:{name}", lambda: self._forget_now(name))
 
     def _forget_now(self, name: str) -> str:
-        """Delete a removed source's mirror copies, unless it was added again meanwhile.
+        """Delete a removed source's index entries, unless it was added again meanwhile.
 
         Args:
             name: Source name.
@@ -234,9 +236,9 @@ class SourceDesk:
         """
         with self._config_lock:
             if any(s.name == name for s in self._load_config().sources):
-                return f"source {name}: configured again, mirror kept"
-            forget_source(self._layout, name)
-        return f"source {name}: mirror removed; {self._reindex_now()}"
+                return f"source {name}: configured again, index kept"
+            self._forget(name)
+        return f"source {name}: index entries removed; {self._reindex_now()}"
 
     def _record_existing(self, source: Source) -> None:
         """Record a source that was configured by hand, so its removal can be reverted.

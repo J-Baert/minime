@@ -27,7 +27,7 @@ def build_source(
     """Build a source for a folder that exists and lies outside the data folder.
 
     Args:
-        folder: The folder to mirror, absolute, relative or starting with ``~``.
+        folder: The folder to index, absolute, relative or starting with ``~``.
         layout: The data folder.
         taken_names: Names already used by other sources.
         name: Name to use; derived from the folder name when omitted.

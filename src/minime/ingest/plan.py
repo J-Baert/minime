@@ -1,13 +1,44 @@
-"""Compare a scan with the manifest: which files to convert, keep or forget. Pure."""
+"""Compare a scan with the index: which files to convert, keep or forget. Pure."""
 
 from __future__ import annotations
 
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from pathlib import PurePosixPath
+from typing import Protocol
 
-from minime.ingest.manifest import ManifestEntry
 from minime.ingest.vocabulary import SourceFile
+
+
+class IndexedFile(Protocol):
+    """What the plan needs to know about a file that is already indexed."""
+
+    @property
+    def size(self) -> int:
+        """Return the size recorded at indexing.
+
+        Returns:
+            Size in bytes.
+        """
+        ...
+
+    @property
+    def mtime_ns(self) -> int:
+        """Return the modification time recorded at indexing.
+
+        Returns:
+            Nanoseconds since the epoch.
+        """
+        ...
+
+    @property
+    def fingerprint(self) -> str:
+        """Return the conversion fingerprint recorded at indexing.
+
+        Returns:
+            The fingerprint.
+        """
+        ...
 
 
 @dataclass(frozen=True, slots=True)
@@ -17,9 +48,9 @@ class SourcePlan:
     Attributes:
         candidates: New files, files whose size or mtime changed, and files last
             converted under a different fingerprint. The pipeline hashes them;
-            a touched-but-identical file is only refreshed in the manifest.
-        unchanged: Files whose size, mtime and fingerprint all match the manifest.
-        deleted: Manifest keys (relative POSIX paths) that are no longer on disk.
+            a touched-but-identical file is only refreshed in the index.
+        unchanged: Files whose size, mtime and fingerprint all match the index.
+        deleted: Indexed paths (relative POSIX paths) that are no longer on disk.
     """
 
     candidates: tuple[SourceFile, ...]
@@ -29,7 +60,7 @@ class SourcePlan:
 
 def plan_source(
     files: Iterable[SourceFile],
-    entries: Mapping[str, ManifestEntry],
+    entries: Mapping[str, IndexedFile],
     *,
     build_fingerprint: Callable[[PurePosixPath], str],
     force: bool = False,
@@ -38,7 +69,7 @@ def plan_source(
 
     Args:
         files: The files the scan found.
-        entries: The source's manifest entries, keyed by relative POSIX path.
+        entries: The source's index records, keyed by relative POSIX path.
         build_fingerprint: The current conversion fingerprint for a relative path.
         force: Treat every file as a candidate (``minime ingest --force``).
 
@@ -62,14 +93,14 @@ def plan_source(
 
 def _is_unchanged(
     source_file: SourceFile,
-    entry: ManifestEntry,
+    entry: IndexedFile,
     build_fingerprint: Callable[[PurePosixPath], str],
 ) -> bool:
-    """Return whether a file matches its manifest entry without reading the file.
+    """Return whether a file matches its index record without reading the file.
 
     Args:
         source_file: The scanned file.
-        entry: Its manifest entry.
+        entry: Its index record.
         build_fingerprint: The current conversion fingerprint for a relative path.
 
     Returns:

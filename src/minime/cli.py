@@ -15,6 +15,7 @@ from pathlib import Path
 from minime.agents import install_builtin_agents
 from minime.cloud import detect_cloud_sync, read_icloud_synced_folders
 from minime.config import Config, load_config, write_config
+from minime.docindex.store import DocIndex
 from minime.doctor import has_failures, run_checks
 from minime.errors import ConfigError, MinimeError, ModelDownloadError, QmdError
 from minime.gitstore import GitStore
@@ -105,7 +106,7 @@ def _build_parser() -> argparse.ArgumentParser:
         "init",
         parents=[root_option],
         help="create the minime data folder",
-        description="Create the minime data folder (mirror/, store/, state/, config.yaml). "
+        description="Create the minime data folder (store/, state/, config.yaml). "
         "Safe to re-run: existing config and store are kept.",
     )
     init.add_argument(
@@ -118,16 +119,33 @@ def _build_parser() -> argparse.ArgumentParser:
     ingest = commands.add_parser(
         "ingest",
         parents=[root_option],
-        help="mirror the configured source folders",
-        description="Convert new and changed files in the source folders to the mirror, and "
-        "remove the mirror copies of deleted files. Unchanged files are skipped. "
-        "Original files are only read.",
+        help="index the configured source folders",
+        description="Index new and changed files in the source folders and forget deleted "
+        "ones. Files are converted in memory; no copy of their text is kept. Unchanged files "
+        "are skipped. Original files are only read.",
     )
     ingest.add_argument(
         "--source", action="append", default=[], metavar="NAME", help="only this source"
     )
     ingest.add_argument("--force", action="store_true", help="convert every file again")
     ingest.set_defaults(handler=_run_ingest)
+
+    check = commands.add_parser(
+        "check",
+        parents=[root_option],
+        help="remove index entries whose original is gone or unreadable",
+        description="Probe every indexed original without reading it. Entries whose original "
+        "was deleted, moved or cannot be read are removed. A source whose whole folder is "
+        "missing (unmounted drive, OneDrive signed out) is only reported; check it, then use "
+        "--prune-offline to remove its entries.",
+    )
+    check.add_argument("--source", metavar="NAME", help="only this source")
+    check.add_argument(
+        "--prune-offline",
+        action="store_true",
+        help="also remove the entries of sources whose folder is missing",
+    )
+    check.set_defaults(handler=_run_check)
 
     _add_source_commands(commands, root_option)
     _add_service_commands(commands, root_option)
@@ -232,11 +250,11 @@ def _add_source_commands(
     add = actions.add_parser(
         "add",
         parents=[root_option],
-        help="register a folder to mirror (read-only)",
-        description="Register a folder to mirror. minime only ever reads it. "
+        help="register a folder to index (read-only)",
+        description="Register a folder to index. minime only ever reads it. "
         "Run `minime ingest` afterwards.",
     )
-    add.add_argument("folder", type=Path, help="folder to mirror")
+    add.add_argument("folder", type=Path, help="folder to index")
     add.add_argument("--name", help="source name (default: derived from the folder name)")
     add.add_argument(
         "--include", action="append", default=[], metavar="GLOB", help="only matching files"
@@ -252,8 +270,8 @@ def _add_source_commands(
     remove = actions.add_parser(
         "remove",
         parents=[root_option],
-        help="stop mirroring a folder",
-        description="Unregister a source and delete its mirror copies. "
+        help="stop indexing a folder",
+        description="Unregister a source and delete its index entries. "
         "The original folder is not touched.",
     )
     remove.add_argument("name", help="source name")
@@ -301,7 +319,7 @@ def _confirm_cloud_location(root: Path, provider: str, *, assume_yes: bool) -> b
         Whether to go ahead.
     """
     print(
-        f"WARNING: {root} is synced by {provider}. Your notes, mirror and search index "
+        f"WARNING: {root} is synced by {provider}. Your notes and search index "
         "would leave this machine. Choose a local folder with --root to avoid this.",
         file=sys.stderr,
     )
@@ -344,12 +362,55 @@ def _run_ingest(args: argparse.Namespace) -> int:
     if not config.sources:
         print("No sources configured. Add one with `minime source add <folder>`.")
         return EXIT_OK
-    report = run_ingest(layout, config, only=args.source, force=args.force)
+    qmd = QmdCli(layout) if read_index_config(layout) is not None else None
+    service = Minime(layout, jobs=JobRunner(inline=True), qmd=qmd)
+    report = run_ingest(
+        layout,
+        config,
+        index=service.index,
+        only=args.source,
+        force=args.force,
+        embedder=service.embedder(),
+    )
     _report_ingest(report)
-    if read_index_config(layout) is not None:
-        service = Minime(layout, jobs=JobRunner(inline=True), qmd=QmdCli(layout))
-        print(service.reindex_now())
+    print(service.reindex_now())
     return EXIT_OK
+
+
+def _run_check(args: argparse.Namespace) -> int:
+    """Handle ``minime check``.
+
+    Args:
+        args: Parsed arguments with ``root``, ``source`` and ``prune_offline``.
+
+    Returns:
+        The exit code: 0, or 1 when a source is offline and was kept.
+    """
+    layout, _ = _open_data_folder(args.root)
+    service = Minime(layout, jobs=JobRunner(inline=True))
+    report = service.check_now(args.source, prune_offline=args.prune_offline)
+    for name, count in report.unconfigured_removed:
+        print(f"{name}: no longer configured, {count} entries removed")
+    for source in report.sources:
+        if source.offline:
+            if source.offline_pruned:
+                print(f"{source.name}: folder missing, {source.checked} entries removed")
+            else:
+                print(
+                    f"{source.name}: FOLDER MISSING, {source.checked} entries kept. Check the "
+                    "folder (drive, OneDrive sign-in); if it is gone for good, run "
+                    f"`minime check --source {source.name} --prune-offline`."
+                )
+            continue
+        print(
+            f"{source.name}: {source.checked} checked, {len(source.removed)} removed, "
+            f"{len(source.changed)} changed, {len(source.cloud_only)} cloud-only"
+        )
+        for rel_path, reason in source.removed:
+            print(f"  removed  {rel_path} ({reason})")
+    if report.needs_ingest:
+        print(f"Changed originals: run `minime ingest` ({', '.join(report.needs_ingest)}).")
+    return EXIT_ERROR if report.offline else EXIT_OK
 
 
 def _run_source_add(args: argparse.Namespace) -> int:
@@ -372,7 +433,7 @@ def _run_source_add(args: argparse.Namespace) -> int:
     )
     write_config(add_source(config, source), layout=layout)
     print(f"Added source {source.name!r}: {source.path} (read-only)")
-    print("Run `minime ingest` to mirror it.")
+    print("Run `minime ingest` to index it.")
     return EXIT_OK
 
 
@@ -410,8 +471,10 @@ def _run_source_remove(args: argparse.Namespace) -> int:
     """
     layout, config = _open_data_folder(args.root)
     write_config(remove_source(config, args.name), layout=layout)
-    forget_source(layout, args.name)
-    print(f"Removed source {args.name!r} and its mirror copies. The original folder is untouched.")
+    index = DocIndex(layout.doc_index_file, root=layout.state)
+    forget_source(index, args.name)
+    index.close()
+    print(f"Removed source {args.name!r} and its index entries. The original folder is untouched.")
     return EXIT_OK
 
 
@@ -440,7 +503,7 @@ def _report_ingest(report: IngestReport) -> None:
         report: Outcome of ``run_ingest``.
     """
     for name in report.removed_sources:
-        print(f"{name}: no longer configured, mirror removed")
+        print(f"{name}: no longer configured, index entries removed")
     for source in report.sources:
         print(_summarise_source(source))
         for outcome in source.outcomes:
@@ -458,7 +521,7 @@ def _summarise_source(source: SourceReport) -> str:
         The summary line.
     """
     if not source.available:
-        return f"{source.name}: folder not found, mirror kept as it was"
+        return f"{source.name}: folder not found, index kept as it was"
     converted = source.count("converted")
     detail = ", ".join(
         f"{n} {status}"

@@ -1,1 +1,1 @@
-"""Ingestion: turn read-only source folders into the markdown mirror. Entry point: ``pipeline``."""
+"""Ingestion: index read-only source folders without keeping copies. Entry point: ``pipeline``."""

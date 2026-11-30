@@ -69,7 +69,7 @@ def test_add_source_tool_indexes_folder(tmp_path: Path) -> None:
     result = _run(service, "add_source", {"folder": str(folder)})
 
     assert result.structured_content["name"] == "docs"
-    assert (service.layout.mirror / "docs" / "a.txt.md").is_file()
+    assert [r.rel_path for r in service.index.records("docs")] == ["a.txt"]
 
 
 def test_http_app_mounts_one_endpoint_per_profile_plus_health(tmp_path: Path) -> None:
@@ -111,3 +111,19 @@ def test_unexpected_tool_error_is_logged_and_described_to_agent(
     assert result.is_error is True
     assert "unexpected error in list_notes (RuntimeError: disk on fire)" in result.content[0].text
     assert "Tool list_notes failed unexpectedly" in caplog.text
+
+
+def test_check_documents_tool_reports_offline_sources_without_pruning(tmp_path: Path) -> None:
+    service = build_service(tmp_path)
+    folder = tmp_path / "docs"
+    folder.mkdir()
+    (folder / "a.txt").write_text("Alpha", encoding="utf-8")
+    service.add_source(str(folder))
+    (folder / "a.txt").unlink()
+    folder.rmdir()
+
+    result = _run(service, "check_documents", {})
+
+    assert result.structured_content["offline_sources"] == ["docs"]
+    assert "OFFLINE" in result.structured_content["summary"]
+    assert [r.rel_path for r in service.index.records("docs")] == ["a.txt"]

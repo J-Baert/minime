@@ -3,7 +3,7 @@ from __future__ import annotations
 from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath
 
-from minime.ingest.manifest import ManifestEntry
+from minime.docindex.store import DocRecord
 from minime.ingest.plan import plan_source
 from minime.ingest.vocabulary import SourceFile
 
@@ -14,14 +14,15 @@ def _file(rel: str, *, size: int = 10, mtime_ns: int = 1) -> SourceFile:
     )
 
 
-def _entry(*, size: int = 10, mtime_ns: int = 1, fingerprint: str = "fp") -> ManifestEntry:
-    return ManifestEntry(
+def _entry(*, size: int = 10, mtime_ns: int = 1, fingerprint: str = "fp") -> DocRecord:
+    return DocRecord(
+        source="docs",
+        rel_path="x",
         source_hash="sha256:abc",
         size=size,
         mtime_ns=mtime_ns,
         fingerprint=fingerprint,
         status="ok",
-        mirror_path="docs/x.md",
         converted_at=datetime(2026, 1, 1, tzinfo=UTC),
     )
 

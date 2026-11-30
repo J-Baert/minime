@@ -2,13 +2,13 @@
 
 > Your personal knowledge layer: a local MCP server that serves **skills** and **knowledge** to AI agents. Agents can also maintain it.
 
-Status: draft, 27 Nov 2026; updated after the phase 0 spike (`docs/spikes/phase-0.md`) and phases 1–7 (28 Nov 2026). Version 0.1.0. Background: `../2026-11-27_session-notes.md`.
+Status: draft, 27 Nov 2026; updated after the phase 0 spike (`docs/spikes/phase-0.md`), phases 1–8 (28 Nov 2026) and phase 9 (30 Nov 2026: no copies of source documents). Version 0.1.0. Background: `../2026-11-27_session-notes.md`.
 
 ---
 
 ## 1. Principles (non-negotiable)
 
-1. **The knowledge layer runs locally.** Server, conversion, mirror, index, versioning and search models all run on the user's machine. What the user's agent or LLM does with retrieved content is outside our scope.
+1. **The knowledge layer runs locally.** Server, conversion, index, versioning and search models all run on the user's machine. What the user's agent or LLM does with retrieved content is outside our scope.
 2. **Original files are read-only.** No tool can write, move or delete anything outside minime's own data folder.
 3. **External services are opt-in and visible.** They are off by default, turned on explicitly, labelled per document, shown in `status`, and logged.
 4. **Agent writes take effect immediately, and every one can be reverted.** Each write is one git commit with a `change_id`.
@@ -18,21 +18,23 @@ Status: draft, 27 Nov 2026; updated after the phase 0 spike (`docs/spikes/phase-
 
 ```
  Sources (read-only)          minime data folder (~/minime by default)
- ~/Documents/...      ──►    ├── mirror/        markitdown output (.md + front-matter)
- configured folders          ├── store/  (git)  ├── notes/    knowledge written by agents/user
-                             │                  └── skills/   skill library (SKILL.md packages)
-                             ├── state/         manifest (hash/mtime per source), external-calls log,
-                             │                  .qmd/ (qmd index.yml + index.sqlite)
-                             └── config.yaml
+ ~/Documents/...      ──►    ├── store/  (git)  ├── notes/    knowledge written by agents/user
+ configured folders          │                  └── skills/   skill library (SKILL.md packages)
+   ▲                         ├── state/         docindex.sqlite (documents: pointers, offsets,
+   │ read live (get,         │                  vectors, contentless FTS; no text), external-calls
+   │ snippets, embedding)    │                  log, .qmd/ (qmd index for notes + skills)
+   │                         └── config.yaml
+   │                                 │
+   └──────────────  minime MCP server (llama.cpp embedder in-process)  ◄──►  AI clients
                                      │
-                             qmd daemon (127.0.0.1, index + hybrid search; models in ~/.cache/qmd/models)
-                                     │
-                             minime MCP server  ◄──►  AI clients (Claude, Copilot, Cursor, …)
+                             qmd (stdio child; notes + skills search; models in ~/.cache/qmd/models)
 ```
 
-- **qmd collections:** `mirror` (converted sources), `notes` (the knowledge store) and `skills` (so skills are searchable too).
+*Changed in phase 9 (30 Nov 2026):* there is no `mirror/` any more. Source documents are indexed by minime itself and read live from the originals; qmd only indexes the store. See "Phase 9 as built".
+
+- **qmd collections:** `notes` (the knowledge store) and `skills` (so skills are searchable too). *Until phase 9 also `mirror` (converted sources).* The uri scheme `qmd://mirror/<source>/<path>.md` is kept for source documents, now served by minime's own index.
 - **qmd index location:** a project-local qmd index (`qmd init`) in `state/.qmd/`, so the index lives inside the data folder. qmd is always run with `cwd=state/` **and `PWD=state/`**. *(Phase 2 finding:)* qmd locates the local index through `$PWD`, not the real working directory; with only `cwd` set, `qmd init` wrote `.qmd/` into the caller's folder and collections landed in the user's **global** qmd index. minime therefore also refuses to run any qmd command except `init` until `state/.qmd/index.yml` exists. The GGUF models stay in qmd's shared cache `~/.cache/qmd/models`, and the model URIs are pinned in `state/.qmd/index.yml`. *(Added after phase 0: the spike confirmed that project-local indexes work.)*
-- **Mirror document format** *(extended after phase 0, see spike report §2.2, §2.4, §3.2)*:
+- **Mirror document format** *(superseded in phase 9: no mirror files are written; `get` renders the same top-level front-matter live, without `qmd.metadata`)* *(extended after phase 0, see spike report §2.2, §2.4, §3.2)*:
   - **Front-matter, top level** (human-readable): `source`, `source_path`, `source_rel_path`, `source_hash`, `source_size`, `source_mtime`, `converted_at`, `converter`, `mirror_format`, `status` (`ok`/`empty`/`failed`/`skipped`), `external_services: []`, plus `empty: true` and a `note` (why it failed or was skipped) when they apply. *(Fields after `source_mtime` added in phase 1.)*
   - **Front-matter, `qmd.metadata` block** (filterable in search): scalars and non-empty flat arrays **only**, e.g. `source_ext`, `source_name`, `uses_external_services: false`. **No empty arrays, nulls or nested objects**: qmd silently drops such a document from filtered search. So `external_services` is copied in only when it is non-empty.
   - **First heading written by minime**, e.g. the file name or a mail subject. qmd takes a document's title from its first heading, and markitdown's own first headings are generic ("Email Message", "Sheet1").
@@ -64,12 +66,13 @@ Status: draft, 27 Nov 2026; updated after the phase 0 spike (`docs/spikes/phase-
 
 **Knowledge, read**
 - `search(query, mode=keyword|semantic|hybrid, collection?, limit?)`
-- `get(path_or_id)`, `multi_get(ids)`: minime **reads the mirror/store files itself** and resolves `qmd://collection/path` URIs to its own folders. *(Changed after phase 0: `qmd get` has no JSON output, and `multi-get` adds line-number prefixes by default.)*
-- `status()`: index state, sources, last sync, active external services
+- `get(path_or_id)`, `multi_get(ids)`: minime **reads the store files itself** and resolves `qmd://collection/path` URIs to its own folders; *(phase 9)* a `qmd://mirror/…` document is converted live from its original. *(Changed after phase 0: `qmd get` has no JSON output, and `multi-get` adds line-number prefixes by default.)*
+- `status()`: index state, sources, last sync, active external services, *(phase 9)* warnings (e.g. an offline source)
+- `check_documents(source?, prune_offline?)` *(phase 9)*: removes index entries whose original is gone or unreadable; an offline source folder is only reported unless `prune_offline`
 
 **Sources** (an agent tells minime what to index, e.g. "index ~/Documents/Projects")
 - `add_source(folder, name?, include?, exclude?, reason?)` → `change_id`: registers a folder (read-only) and starts ingest
-- `remove_source(name, reason?)` → `change_id`: stops indexing it and removes its mirror copies and index entries (the original files stay untouched); `revert` adds it back *(versioned since the 29 Nov review)*
+- `remove_source(name, reason?)` → `change_id`: stops indexing it and removes its index entries (the original files stay untouched); `revert` adds it back *(versioned since the 29 Nov review)*
 - `list_sources()`
 
 **Knowledge, manage** (writes only inside `store/notes/`)
@@ -93,7 +96,7 @@ Status: draft, 27 Nov 2026; updated after the phase 0 spike (`docs/spikes/phase-
 - `revert_many(change_ids)` *(phase 6)*: undoes several changes (e.g. one routine run) in one new commit, all or nothing
 
 **Catalog** *(phase 6, for routines)*
-- `list_documents(source?, without_notes?)`: mirrored documents and the notes written from each
+- `list_documents(source?, without_notes?)`: indexed source documents and the notes written from each
 - `list_notes(tag?, stale_only?)`: notes with the state of their sources (`current`/`changed`/`unknown`/`missing`)
 - `find_similar_notes(id)`: closest notes in meaning, to spot duplicates
 
@@ -130,6 +133,7 @@ Status: draft, 27 Nov 2026; updated after the phase 0 spike (`docs/spikes/phase-
 | 6 | **Routines as skills** | First built-in routines: "process inbox folder", "turn meeting notes into a knowledge note", "find stale/duplicate notes". | An agent runs a routine end to end, and its changes can be reverted |
 | 7 | **Hardening** | Test suite, README, Claude Desktop + Claude Code config examples, logging, error handling. | A colleague can install it with the README alone |
 | 8 | **Subagents** *(added 28 Nov 2026, Jan)* | Subagent definitions in the store, served over MCP and loadable by Claude Code natively, plus one built-in agent. | A Claude Code session delegates to a minime agent that uses minime's tools, and an agent change can be reverted |
+| 9 | **No copies** *(added 30 Nov 2026, Jan: privacy)* | Source documents indexed without storing their text; read live from the originals; `check` removes broken links. | No sentence of a source file is found anywhere in the data folder, and search still works by keyword and meaning |
 
 Phases 1–3 make an **MVP that is usable right away**: searchable files plus notes that agents maintain.
 
@@ -220,6 +224,19 @@ Phases 1–3 make an **MVP that is usable right away**: searchable files plus no
 - **The data folder is owner-only.** Files and folders inherited the caller's umask (usually `022`), so a data folder in a shared location left the mirror, notes, logs and config readable by other users of the Mac. The CLI now sets umask `077` at startup (qmd and git children inherit it: new files `0600`, folders `0700`), `init` and `serve` reset the data folder itself to `0700` when it is looser (one mode protects everything below it), and `doctor` warns with the `chmod` command.
 - **Source changes are versioned.** `add_source`/`remove_source` rewrote `config.yaml` and deleted mirror data without a change id, contradicting principle 4. `config.yaml` stays the configuration (and stays hand-editable), but every add or remove through the tools is now also one store change that writes or deletes `store/sources/<name>.yaml` (`minime.source_desk`). Both tools return a `change_id` and show in `history`. After `revert`/`revert_many`, minime applies the records the revert touched to `config.yaml`: an undone removal re-adds the source and mirrors it again (the mirror is derived data, rebuilt from the originals), an undone add removes it. A source configured by hand is recorded first (`record source: <name>`, by `minime`) so its removal can be undone too. Records are a log, not configuration: editing one by hand changes nothing. The CLI's `minime source add/remove` stay unversioned: they are the user's own edits, like editing `config.yaml`.
 - **Source removal no longer races ingest.** `remove_source` deleted the mirror and manifest entries on the calling thread while the job worker could be ingesting that source, which could write them back. The config change still happens at once; the cleanup is now a job on the same single worker, so it runs after any ingest in progress, and it is skipped when the source was added again in the meantime.
+
+**Phase 9 as built** *(30 Nov 2026; spike: `docs/spikes/no-copy-index.md`)*:
+- **Why:** Jan's goal is privacy: no readable copy of a document should exist outside its original location. The mirror plus qmd stored each document's text three times (`mirror/`, qmd's `content` table, qmd's FTS table), and qmd 2.9 cannot run without storing text, so source documents left qmd.
+- **Decided (Jan, 30 Nov):** option 1 of the spike (minime's own index); embeddings through **llama-cpp-python** with the GGUF qmd already downloaded (no new download; compiles at install, needs the Xcode command-line tools); a **cloud-only** OneDrive/iCloud original is downloaded by `get` but never for a snippet; a **missing source folder** is reported, never removed, until the user checks and asks (`--prune-offline`).
+- **Index** (`state/docindex.sqlite`, `minime.docindex.store`): per file the source, path, hash, size, mtime, fingerprint, status, note, external services and embedding model; per chunk (about 2 000 characters, 200 overlap, ending at a paragraph, line or word) the character offsets and a float32 vector. Keyword search is a **contentless** FTS5 table (`content=''`): words and positions, no text. File names (and a mail's subject) are indexed as words too, so empty conversions stay findable by name. `secure_delete` zeroes deleted rows and `auto_vacuum` returns freed pages. The file is opened through the path guard (`open_database_inside`).
+- **No text on disk:** ingest converts in memory, chunks, embeds and indexes, then drops the conversion. Snippets, `get` and later embedding (`embed_pending`, for documents indexed while the model was missing or after a model change) convert the original again, with a 16-entry in-memory cache keyed by path, size and mtime. A test ingests real files and asserts that no sentence from them appears in any file under the data folder; on the real OneDrive source, 0 of 71 sampled phrases were found.
+- **Search:** keyword (BM25 over chunks), semantic (cosine over all vectors in numpy, reloaded only when the index generation changes) and hybrid (reciprocal rank fusion, k = 60), best chunk per document. Without a collection, document hits and qmd's note/skill hits are fused by rank. Embedding prompts match qmd's (`title: … | text: …` / `task: search result | query: …` for embeddinggemma). No reranker and no query expansion for documents yet; add them back if real queries show the need.
+- **Snippets** are cut from a live conversion at the chunk's offsets, and withheld with a note when the original is cloud-only, missing, offline, changed since indexing (offsets would be wrong), or was converted by an external service (a snippet must not send it again).
+- **`get` on a document** probes the original, converts it live and renders the old front-matter plus `read_live: true`; a changed original is returned as it is now, marked `stale: true`, and its source is queued for ingest. A gone original gives an error that points to `check`.
+- **`check`** (`minime check`, MCP `check_documents`, and before every full ingest: startup and nightly) probes every indexed original without reading it (`lstat`, `os.access`, the macOS `SF_DATALESS` flag): missing or unreadable → entry removed; changed → reported; cloud-only → kept; whole source folder missing → kept, shown in `status.warnings` and by a non-zero exit of `minime check`, removed only with `prune_offline`.
+- **Migration:** the first ingest or reindex deletes `mirror/` and `state/manifest.json`, removes qmd's `mirror` collection and runs `qmd cleanup` (drops the stored text and vacuums). The conversion fingerprint changed (`index-v2`), so every file is indexed again. Uris stay `qmd://mirror/<source>/<path>.md`, so note provenance keeps working; `source_hash` is still the SHA-256 of the original.
+- **Measured** (OneDrive source, 136 files, 1.4 MB of text): first index 65 s with Metal (`n_gpu_layers=-1`; 4 min 35 s CPU only), index file 4.7 MB (about 2.4 MB vectors). Searches 0.01–0.8 s, the first semantic one about 3 s while the model loads.
+- **Open:** a search-quality benchmark of the new document search against qmd on a fixed query set (the spike's sub-question) is not done yet; a `get` of a document converted by an external service calls that service again (logged; only audio transcription can be on today). Snippets never do: such hits show a note instead.
 
 **`minime setup-models` (phase 2)** *(added after phase 0, spike §2.5)*: it runs `qmd pull` itself, with progress and a stall timeout. On corporate networks, HTTPS often goes through a TLS-inspecting proxy whose root CA Node does not trust. `qmd pull` then **hangs forever without an error**. On a stall or a certificate error, `setup-models` explains this. With the user's OK, it exports that inspection root from the macOS System keychain to `state/` and retries with `NODE_EXTRA_CA_CERTS`. That adds one CA; it never disables TLS verification. The download is logged as an external call.
 

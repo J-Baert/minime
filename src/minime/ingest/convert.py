@@ -8,7 +8,7 @@ network is only present when its ``external_services`` switch is on:
   is importable (spike report §3.4). It is registered only when
   ``audio_transcription`` is on, which also keeps audio inside other files out.
 - URL converters (YouTube, Wikipedia, Bing, RSS) and ``ZipConverter`` are never
-  registered: minime mirrors local files, and archives are out of scope for v1.
+  registered: minime indexes local files, and archives are out of scope for v1.
 - ``ImageConverter`` gets no ``llm_client`` and no ``exiftool``, so it stays local.
 - Mail (``.msg``, ``.eml``) goes through minime's own converters in
   ``minime.ingest.mail``, which keep CC, date, names and HTML-only bodies.
@@ -49,12 +49,14 @@ from minime.ingest.mail import (
     EmlMailConverter,
     MsgMailConverter,
 )
-from minime.ingest.mirror import MIRROR_FORMAT_VERSION
 from minime.ingest.vocabulary import ConversionStatus
 
 logger = logging.getLogger(__name__)
 
 CONVERTER_ID = f"markitdown {markitdown_version}"
+INDEX_FORMAT_VERSION = 2
+"""Bumped when the way a conversion is indexed changes; every file is converted again.
+Version 2 (phase 9): no mirror copy, chunk offsets and vectors in ``state/docindex.sqlite``."""
 AUDIO_EXTENSIONS = frozenset({".wav", ".mp3", ".m4a", ".mp4"})
 SUPPORTED_EXTENSIONS = (
     frozenset(
@@ -145,10 +147,10 @@ class Converter:
             rel_path: Path of the file relative to its source folder.
 
         Returns:
-            Converter version, mirror format and the services that apply to the file.
+            Converter version, index format and the services that apply to the file.
         """
         services = ",".join(select_services(rel_path, self._services))
-        fingerprint = f"{CONVERTER_ID}|mirror-v{MIRROR_FORMAT_VERSION}|services={services}"
+        fingerprint = f"{CONVERTER_ID}|index-v{INDEX_FORMAT_VERSION}|services={services}"
         if rel_path.suffix.lower() in MAIL_EXTENSIONS:
             fingerprint += f"|mail-v{MAIL_CONVERTER_VERSION}"
         return fingerprint

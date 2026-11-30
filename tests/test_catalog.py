@@ -91,11 +91,11 @@ def test_percent_encoded_source_uri_is_stored_canonically(tmp_path: Path) -> Non
 @pytest.mark.parametrize(
     ("uri", "error", "match"),
     [
-        ("qmd://notes/other.md", InvalidReferenceError, r"must be mirrored documents"),
-        ("qmd://mirror/inbox/nope.md", DocumentNotFoundError, r"No mirrored document"),
+        ("qmd://notes/other.md", InvalidReferenceError, r"must be source documents"),
+        ("qmd://mirror/inbox/nope.md", DocumentNotFoundError, r"No indexed source document"),
         ("qmd://mirror/../config.yaml", InvalidReferenceError, r"invalid path"),
     ],
-    ids=["not-mirror", "missing", "traversal"],
+    ids=["not-a-document", "missing", "traversal"],
 )
 def test_add_note_rejects_bad_sources(
     tmp_path: Path, uri: str, error: type[Exception], match: str

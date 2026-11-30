@@ -1,35 +1,34 @@
 """What minime holds, and how notes relate to the documents they were written from.
 
-Routines use this to work incrementally: ``list_documents`` shows which mirrored
+Routines use this to work incrementally: ``list_documents`` shows which source
 documents already have a note, and ``list_notes`` shows which notes rest on an
 original that changed or disappeared since the note last used it. Both compare
-the ``source_hash`` a note recorded with the one in the ingest manifest.
+the ``source_hash`` a note recorded with the one in the document index.
 """
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
-from pathlib import PurePosixPath
 from typing import Any, Literal
 
+from minime.docindex.query import build_doc_uri, split_doc_path
+from minime.docindex.store import DocIndex, DocRecord
 from minime.errors import DocumentNotFoundError, InvalidReferenceError
-from minime.ingest.manifest import Manifest, load_manifest
 from minime.note_book import NoteBook
 from minime.notes import Note, NoteSource
-from minime.paths import DataLayout, resolve_inside
 from minime.search import build_uri, parse_reference
 
 MAX_PAGE = 200
 SourceState = Literal["current", "changed", "unknown", "missing"]
 """``current``: same original as when the note used it; ``changed``: the original
 changed since; ``unknown``: the note recorded no hash; ``missing``: the document is
-no longer mirrored (deleted, or its source removed)."""
+no longer indexed (deleted, unreadable, or its source removed)."""
 
 
 @dataclass(frozen=True, slots=True)
 class DocumentInfo:
-    """One mirrored document, from the ingest manifest.
+    """One source document, from the document index.
 
     Attributes:
         uri: ``qmd://mirror/<path>``; pass it to ``get``.
@@ -48,27 +47,26 @@ class DocumentInfo:
     source_hash: str
 
 
-def build_document_index(manifest: Manifest) -> dict[str, DocumentInfo]:
-    """Index every mirrored document by uri. Pure.
+def build_document_index(records: Iterable[DocRecord]) -> dict[str, DocumentInfo]:
+    """Index every source document by uri. Pure.
 
     Args:
-        manifest: The ingest manifest.
+        records: The document index's records.
 
     Returns:
         Canonical uri to document.
     """
     index = {}
-    for source, entries in manifest.sources.items():
-        for rel_path, entry in entries.items():
-            uri = build_uri("mirror", PurePosixPath(entry.mirror_path))
-            index[uri] = DocumentInfo(
-                uri=uri,
-                source=source,
-                path=rel_path,
-                status=entry.status,
-                converted_at=entry.converted_at.isoformat(timespec="seconds"),
-                source_hash=entry.source_hash,
-            )
+    for record in records:
+        uri = build_doc_uri(record.source, record.rel_path)
+        index[uri] = DocumentInfo(
+            uri=uri,
+            source=record.source,
+            path=record.rel_path,
+            status=record.status,
+            converted_at=record.converted_at.isoformat(timespec="seconds"),
+            source_hash=record.source_hash,
+        )
     return index
 
 
@@ -132,16 +130,16 @@ def describe_note(note: Note, documents: Mapping[str, DocumentInfo]) -> dict[str
 
 
 class Catalog:
-    """Read-only views over the mirror and the notes."""
+    """Read-only views over the source documents and the notes."""
 
-    def __init__(self, layout: DataLayout, notes: NoteBook) -> None:
-        """Bind to a data folder.
+    def __init__(self, index: DocIndex, notes: NoteBook) -> None:
+        """Bind to the document index and the notes.
 
         Args:
-            layout: The data folder.
+            index: The document index.
             notes: The notes.
         """
-        self._layout = layout
+        self._index = index
         self._notes = notes
 
     def resolve_sources(self, references: Sequence[str]) -> tuple[NoteSource, ...]:
@@ -154,31 +152,29 @@ class Catalog:
             The sources.
 
         Raises:
-            InvalidReferenceError: If a reference is not a mirrored document.
-            DocumentNotFoundError: If the document does not exist.
+            InvalidReferenceError: If a reference is not a source document.
+            DocumentNotFoundError: If the document is not indexed.
         """
-        documents = self._documents()
         sources = []
         for reference in references:
             collection, path = parse_reference(reference)
             if collection != "mirror":
                 message = (
-                    f"Note sources must be mirrored documents (qmd://mirror/…), got {reference!r}."
+                    f"Note sources must be source documents (qmd://mirror/…), got {reference!r}."
                 )
                 raise InvalidReferenceError(message)
-            if not resolve_inside(self._layout.mirror / path, root=self._layout.mirror).is_file():
-                raise DocumentNotFoundError(f"No mirrored document {reference!r}.")
-            uri = build_uri("mirror", path)
-            document = documents.get(uri)
+            record = self._index.record(*split_doc_path(path))
+            if record is None:
+                raise DocumentNotFoundError(f"No indexed source document {reference!r}.")
             sources.append(
-                NoteSource(uri=uri, source_hash=document.source_hash if document else "")
+                NoteSource(uri=build_uri("mirror", path), source_hash=record.source_hash)
             )
         return tuple(sources)
 
     def list_documents(
         self, *, source: str | None, without_notes: bool, limit: int, offset: int
     ) -> dict[str, Any]:
-        """List mirrored documents with the notes written from them.
+        """List source documents with the notes written from them.
 
         Args:
             source: Only this source; all sources when ``None``.
@@ -236,12 +232,12 @@ class Catalog:
         return _page(rows, key="notes", limit=limit, offset=offset)
 
     def _documents(self) -> dict[str, DocumentInfo]:
-        """Index the documents in the current manifest.
+        """Index the documents in the document index.
 
         Returns:
             Canonical uri to document.
         """
-        return build_document_index(load_manifest(self._layout.manifest_file))
+        return build_document_index(self._index.records())
 
 
 def _page(rows: list[dict[str, Any]], *, key: str, limit: int, offset: int) -> dict[str, Any]:

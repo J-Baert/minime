@@ -183,7 +183,7 @@ def build_uri(collection: str, path: PurePosixPath) -> str:
 
 
 def read_document(layout: DataLayout, reference: str) -> Document:
-    """Read a document from the data folder by reference.
+    """Read a note or skill file from the store by reference.
 
     Args:
         layout: The data folder.
@@ -197,7 +197,10 @@ def read_document(layout: DataLayout, reference: str) -> Document:
         DocumentNotFoundError: If no such file exists.
     """
     collection, path = parse_reference(reference)
-    folder = layout.collections[collection]
+    folder = layout.collections.get(collection)
+    if folder is None:
+        message = f"{build_uri(collection, path)!r} is not a file in the store; it is read live."
+        raise DocumentNotFoundError(message)
     try:
         target = resolve_inside(folder / Path(path), root=folder)
     except ValueError as exc:

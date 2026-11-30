@@ -92,7 +92,7 @@ def test_add_source_registers_and_ingests_then_remove_cleans_up(tmp_path: Path) 
         "originals_touched": False,
     }
     assert service.load_config().sources == ()
-    assert not (service.layout.mirror / "docs").exists()
+    assert service.index.records("docs") == ()
     assert (folder / "a.txt").read_text(encoding="utf-8") == "Alpha"
 
 

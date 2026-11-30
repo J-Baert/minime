@@ -36,3 +36,9 @@ def fake_qmd(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> FakeQmd:
     monkeypatch.setenv("FAKE_QMD_LOG", str(log))
     monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
     return FakeQmd(wrapper, log)
+
+
+@pytest.fixture(autouse=True)
+def _isolated_model_cache(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Point qmd's model cache at ``tmp_path``, so no test ever loads the user's real models."""
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))

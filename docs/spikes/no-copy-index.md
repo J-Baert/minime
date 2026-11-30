@@ -63,3 +63,5 @@ Engine for the `mirror` collection (notes and skills can stay on qmd, since `sto
 3. **Accept qmd processors** (2 copies, both inside `index.sqlite`, retired when the original goes). This does not meet the goal; it is listed only for completeness.
 
 Open sub-questions for option 1: a quality benchmark against qmd on a fixed query set before switching; migrating `qmd://mirror/...` URIs in note provenance; whether `get` on a cloud-only OneDrive file should download it or refuse.
+
+**Decided (2026-11-30, Jan): option 1**, with llama-cpp-python for embeddings, `get` downloading cloud-only files (snippets never do), and offline source folders reported, not removed, until the user confirms. Built as phase 9; see "Phase 9 as built" in `docs/PLAN.md`.

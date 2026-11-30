@@ -9,28 +9,45 @@ from __future__ import annotations
 
 import logging
 import threading
-from collections.abc import Callable, Collection, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import asdict
 from datetime import UTC, datetime
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any
 
 from minime.agent_desk import AgentDesk
 from minime.catalog import Catalog
 from minime.config import Config, load_config
+from minime.docindex.check import CheckReport, check_documents, summarise_check
+from minime.docindex.embedder import Embedder, LlamaEmbedder
+from minime.docindex.live import LiveReader, probe
+from minime.docindex.query import DocSearch, render_source_document, split_doc_path
+from minime.docindex.store import DocIndex
 from minime.errors import ConfigError, DocumentNotFoundError, MinimeError, QmdError
 from minime.gitstore import Change, GitStore
 from minime.ingest.convert import Converter
-from minime.ingest.manifest import load_manifest
-from minime.ingest.pipeline import run_ingest, summarise_ingest
+from minime.ingest.pipeline import (
+    embed_pending,
+    forget_source,
+    remove_legacy_copies,
+    run_ingest,
+    summarise_ingest,
+)
 from minime.jobs import JobRunner
-from minime.models import ModelStatus, are_models_ready, check_models, find_model_cache_dir
+from minime.models import (
+    ModelStatus,
+    are_models_ready,
+    build_model_cache_path,
+    check_models,
+    find_model_cache_dir,
+)
 from minime.note_book import NoteBook
 from minime.paths import DataLayout, build_layout
 from minime.qmd import QmdCli, read_index_config
 from minime.search import (
     Document,
     SearchBackend,
+    SearchHit,
     SearchMode,
     SearchResults,
     build_query_body,
@@ -46,6 +63,10 @@ logger = logging.getLogger(__name__)
 
 MAX_MULTI_GET = 20
 _SIMILAR_QUERY_CHARS = 500
+_RRF_K = 60
+
+EmbedderFactory = Callable[[str, Path], Embedder]
+"""Builds an embedder from a model URI and its GGUF file (tests pass a fake)."""
 
 
 class Minime:
@@ -60,6 +81,7 @@ class Minime:
         qmd: QmdCli | None = None,
         model_cache_dir: Path | None = None,
         clock: Callable[[], datetime] | None = None,
+        build_embedder: EmbedderFactory | None = None,
     ) -> None:
         """Assemble minime for one data folder.
 
@@ -70,6 +92,7 @@ class Minime:
             qmd: qmd CLI runner for index maintenance; skipped when ``None`` (tests).
             model_cache_dir: qmd's model cache; the default location when omitted.
             clock: Returns the current aware time (tests pass a fixed one).
+            build_embedder: Builds the document embedder; llama.cpp when omitted.
 
         Raises:
             ConfigError: If there is no minime data folder at ``layout.root``.
@@ -83,7 +106,21 @@ class Minime:
         self._qmd = qmd
         self._model_cache_dir = model_cache_dir or find_model_cache_dir()
         self._clock = clock
+        self._build_embedder = build_embedder or _build_llama_embedder
+        self._embedder: Embedder | None = None
         self._config_lock = threading.Lock()
+        self.index = DocIndex(layout.doc_index_file, root=layout.state)
+        self.reader = LiveReader(
+            layout,
+            build_converter=lambda: Converter(self.load_config().external_services),
+            clock=self._now,
+        )
+        self.documents = DocSearch(
+            self.index,
+            reader=self.reader,
+            source_folders=self.source_folders,
+            embedder=self.embedder,
+        )
         self.store = GitStore(layout)
         self.skills = SkillDesk(
             SkillLibrary(layout, self.store),
@@ -92,7 +129,7 @@ class Minime:
         )
         self.agents = AgentDesk(layout, self.store, allowed_for=self._allowed)
         self.notes = NoteBook(layout, self.store, now=self._now)
-        self.catalog = Catalog(layout, self.notes)
+        self.catalog = Catalog(self.index, self.notes)
         self.sources = SourceDesk(
             layout,
             self.store,
@@ -100,6 +137,7 @@ class Minime:
             submit=self.jobs.submit,
             schedule_ingest=self.schedule_ingest,
             reindex_now=self.reindex_now,
+            forget=lambda name: forget_source(self.index, name),
             now=self._now,
         )
 
@@ -136,7 +174,11 @@ class Minime:
         limit: int = 10,
         profile: str | None = None,
     ) -> SearchResults:
-        """Search the mirror, the notes and the skills.
+        """Search the source documents, the notes and the skills.
+
+        Source documents (collection ``mirror``) are searched in minime's own index;
+        notes and skills in qmd. Without a collection both run and their rankings
+        are fused.
 
         Args:
             query: What to look for, in any language.
@@ -149,25 +191,68 @@ class Minime:
             The hits, and the mode that actually ran.
 
         Raises:
-            QmdError: If the search daemon is not available, or semantic search is
-                asked for while the models are missing.
+            QmdError: If the search daemon is needed but not available, or semantic
+                search is asked for while the models are missing.
         """
-        if self._search_backend is None:
-            raise QmdError("Search is not available: start it with `minime serve`.")
+        build_query_body(query, mode=mode, collections=[collection] if collection else [])
         effective, note = mode, ""
-        if mode != "keyword" and not are_models_ready(self.model_statuses()):
+        if mode != "keyword" and not self._semantic_ready(collection):
             if mode == "semantic":
                 raise QmdError("Semantic search needs the models; run `minime setup-models`.")
             effective, note = "keyword", "models missing; ran keyword search instead"
-        body = build_query_body(
-            query, mode=effective, collections=[collection] if collection else [], limit=limit
-        )
-        hits = tuple(
-            hit
-            for hit in parse_hits(self._search_backend.query(body))
-            if hit.collection != "skills" or self.skills.is_visible_path(hit.path, profile=profile)
-        )
-        return SearchResults(hits=hits, mode=effective, note=note)
+        rankings = []
+        if collection in (None, "mirror"):
+            rankings.append(self.documents.search(query, mode=effective, limit=limit))
+        if collection != "mirror":
+            rankings.append(
+                self._search_store(query, mode=effective, collection=collection, limit=limit)
+            )
+            rankings[-1] = tuple(
+                hit
+                for hit in rankings[-1]
+                if hit.collection != "skills"
+                or self.skills.is_visible_path(hit.path, profile=profile)
+            )
+        hits = rankings[0] if len(rankings) == 1 else fuse_hits(rankings)
+        return SearchResults(hits=hits[:limit], mode=effective, note=note)
+
+    def _semantic_ready(self, collection: str | None) -> bool:
+        """Return whether every engine a search would use has its models.
+
+        Args:
+            collection: The collection searched; ``None`` for all.
+
+        Returns:
+            Documents need the embedding model; notes and skills need qmd's models.
+        """
+        documents = collection != "mirror" or self.embedder() is not None
+        store = collection == "mirror" or are_models_ready(self.model_statuses())
+        if collection is None:
+            documents = self.embedder() is not None
+        return documents and store
+
+    def _search_store(
+        self, query: str, *, mode: SearchMode, collection: str | None, limit: int
+    ) -> tuple[SearchHit, ...]:
+        """Search the notes and skills through qmd.
+
+        Args:
+            query: What to look for.
+            mode: The mode to run.
+            collection: ``notes`` or ``skills``; both when ``None``.
+            limit: Maximum number of results.
+
+        Returns:
+            The hits, best first.
+
+        Raises:
+            QmdError: If the search daemon is not available.
+        """
+        if self._search_backend is None:
+            raise QmdError("Search is not available: start it with `minime serve`.")
+        collections = [collection] if collection else ["notes", "skills"]
+        body = build_query_body(query, mode=mode, collections=collections, limit=limit)
+        return parse_hits(self._search_backend.query(body))
 
     def get(self, reference: str, *, profile: str | None = None) -> Document:
         """Read one document by ``qmd://`` URI or ``<collection>/<path>``.
@@ -187,7 +272,46 @@ class Minime:
             path.as_posix(), profile=profile
         ):
             raise DocumentNotFoundError(f"No document at {reference!r}.")
+        if collection == "mirror":
+            return self._read_source_document(path)
         return read_document(self.layout, reference)
+
+    def _read_source_document(self, path: PurePosixPath) -> Document:
+        """Convert a source document live from its original.
+
+        A cloud-only original is downloaded by reading it. An original that changed
+        since it was indexed is returned as it is now, marked ``stale``, and an
+        ingest of its source is queued.
+
+        Args:
+            path: Path inside the ``mirror`` collection, e.g. ``docs/plan.pdf.md``.
+
+        Returns:
+            The document, with a front-matter header describing the original.
+
+        Raises:
+            DocumentNotFoundError: If it is not indexed or its original cannot be read.
+        """
+        source, rel_path = split_doc_path(path)
+        record = self.index.record(source, rel_path)
+        folder = self.source_folders().get(source)
+        if record is None or folder is None:
+            raise DocumentNotFoundError(f"No indexed source document 'qmd://mirror/{path}'.")
+        original = folder / rel_path
+        availability = probe(original, source_folder=folder)
+        if availability not in ("ok", "cloud_only"):
+            message = (
+                f"The original of 'qmd://mirror/{path}' is {availability.replace('_', ' ')}: "
+                f"{str(original)!r}. Run `check` to clean up entries that point nowhere."
+            )
+            raise DocumentNotFoundError(message)
+        live = self.reader.read(original, rel_path=rel_path)
+        stale = (live.size, live.mtime_ns) != (record.size, record.mtime_ns)
+        if stale:
+            self.schedule_ingest(source)
+        return render_source_document(
+            path, record=record, original=original, conversion=live.conversion, stale=stale
+        )
 
     def multi_get(
         self, references: Sequence[str], *, profile: str | None = None
@@ -234,9 +358,11 @@ class Minime:
         """
         config = self.load_config()
         models = self.model_statuses()
+        sources = self.list_sources()
         return {
             "data_folder": str(self.layout.root),
-            "sources": self.list_sources(),
+            "warnings": build_source_warnings(sources),
+            "sources": sources,
             "external_services": {
                 "enabled": list(config.external_services.enabled),
                 "calls_logged": _count_lines(self.layout.external_calls_log),
@@ -254,18 +380,17 @@ class Minime:
     # --- sources ----------------------------------------------------------------
 
     def list_sources(self) -> list[dict[str, Any]]:
-        """List the source folders with their mirror counts.
+        """List the source folders with their document counts.
 
         Returns:
             One entry per source: name, path, filters, availability and counts per status.
         """
         config = self.load_config()
-        manifest = load_manifest(self.layout.manifest_file)
         sources = []
         for source in config.sources:
-            entries = manifest.sources.get(source.name, {})
+            entries = self.index.records(source.name)
             counts: dict[str, int] = {}
-            for entry in entries.values():
+            for entry in entries:
                 counts[entry.status] = counts.get(entry.status, 0) + 1
             sources.append(
                 {
@@ -290,10 +415,10 @@ class Minime:
         reason: str = "",
         profile: str = "",
     ) -> dict[str, Any]:
-        """Register a folder (read-only) as a versioned change and start mirroring it.
+        """Register a folder (read-only) as a versioned change and start indexing it.
 
         Args:
-            folder: The folder to mirror; ``~`` is expanded.
+            folder: The folder to index; ``~`` is expanded.
             name: Source name; derived from the folder name when omitted.
             include: Glob patterns of which at least one must match, if any are given.
             exclude: Glob patterns of which none may match.
@@ -313,9 +438,9 @@ class Minime:
         )
 
     def remove_source(self, name: str, *, reason: str = "", profile: str = "") -> dict[str, Any]:
-        """Stop mirroring a source as a versioned change (``revert`` adds it back).
+        """Stop indexing a source as a versioned change (``revert`` adds it back).
 
-        Its mirror copies are deleted by a background job; the originals never.
+        Its index entries are deleted by a background job; the originals never.
 
         Args:
             name: Source name.
@@ -472,7 +597,7 @@ class Minime:
         limit: int = 50,
         offset: int = 0,
     ) -> dict[str, Any]:
-        """List mirrored documents and the notes written from them.
+        """List indexed source documents and the notes written from them.
 
         Args:
             source: Only this source.
@@ -623,19 +748,65 @@ class Minime:
             A one-line summary.
         """
         config = self.load_config()
+        check_note = ""
+        if not only:
+            check_note = f"check: {summarise_check(self.check_now())}; "
         report = run_ingest(
             self.layout,
             config,
+            index=self.index,
             only=only,
             force=force,
             clock=self._clock,
             converter=Converter(config.external_services),
+            embedder=self.embedder(),
         )
+        self.reader.clear()
         index_note = self.reindex_now()
-        return f"{summarise_ingest(report)}; {index_note}"
+        return f"{check_note}{summarise_ingest(report)}; {index_note}"
+
+    def check_now(self, source: str | None = None, *, prune_offline: bool = False) -> CheckReport:
+        """Probe every indexed original and remove the entries that point nowhere.
+
+        A missing or unreadable original loses its entry. A source whose whole
+        folder is missing is only reported, unless ``prune_offline`` is set.
+
+        Args:
+            source: Check only this source.
+            prune_offline: Also remove the entries of sources whose folder is missing.
+
+        Returns:
+            The report.
+
+        Raises:
+            ConfigError: If ``source`` is not configured.
+        """
+        folders = self.source_folders()
+        if source is not None and source not in folders:
+            raise ConfigError(f"No source named {source!r}; see list_sources.")
+        report = check_documents(
+            self.index, folders=folders, only=source, prune_offline=prune_offline
+        )
+        self.reader.clear()
+        return report
+
+    def embedder(self) -> Embedder | None:
+        """Return the document embedder, or ``None`` while the embedding model is missing.
+
+        Returns:
+            The embedder for ``search.embed_model``; rebuilt when the setting changes.
+        """
+        uri = self.load_config().search.embed_model
+        if self._embedder is not None and self._embedder.model == uri:
+            return self._embedder
+        path = build_model_cache_path(uri, cache_dir=self._model_cache_dir)
+        if path is None or not path.is_file():
+            return None
+        self._embedder = self._build_embedder(uri, path)
+        return self._embedder
 
     def reindex_now(self) -> str:
-        """Bring the search index in line with the mirror, notes and skills.
+        """Bring the search indexes in line with the documents, notes and skills.
 
         Vectors are only computed when the models are present, so no model is
         ever fetched implicitly; keyword search works either way.
@@ -643,15 +814,23 @@ class Minime:
         Returns:
             A one-line summary.
         """
+        remove_legacy_copies(self.layout)
+        embedder = self.embedder()
+        embedded = 0
+        if embedder is not None:
+            embedded = embed_pending(
+                self.index, folders=self.source_folders(), reader=self.reader, embedder=embedder
+            )
+        documents = f"documents: {embedded} embedded" if embedded else "documents: up to date"
         if self._qmd is None:
-            return "index: skipped (no qmd)"
+            return f"{documents}; index: skipped (no qmd)"
         self._qmd.ensure_collections()
         self._qmd.ensure_embed_model(self.load_config().search.embed_model)
         self._qmd.update()
         if not are_models_ready(self.model_statuses()):
-            return "index: updated (keyword only; models missing)"
+            return f"{documents}; index: updated (keyword only; models missing)"
         self._qmd.embed()
-        return "index: updated and embedded"
+        return f"{documents}; index: updated and embedded"
 
 
 def _store_path(reference: str | None) -> str | None:
@@ -681,3 +860,55 @@ def _count_lines(path: Path) -> int:
         return 0
     with path.open("rb") as handle:
         return sum(1 for _ in handle)
+
+
+def fuse_hits(rankings: Sequence[Sequence[SearchHit]]) -> tuple[SearchHit, ...]:
+    """Merge rankings from different engines with reciprocal rank fusion. Pure.
+
+    Scores from minime's index and from qmd are not comparable, so only ranks
+    count; each hit keeps its own score.
+
+    Args:
+        rankings: Hit lists, best first.
+
+    Returns:
+        One list, best first; a uri found twice is kept once.
+    """
+    fused: dict[str, float] = {}
+    hits: dict[str, SearchHit] = {}
+    for ranking in rankings:
+        for rank, hit in enumerate(ranking, start=1):
+            fused[hit.uri] = fused.get(hit.uri, 0.0) + 1.0 / (_RRF_K + rank)
+            hits.setdefault(hit.uri, hit)
+    return tuple(hits[uri] for uri in sorted(fused, key=lambda uri: -fused[uri]))
+
+
+def build_source_warnings(sources: Sequence[Mapping[str, Any]]) -> list[str]:
+    """Return a warning for every source whose folder is missing but still has entries. Pure.
+
+    Args:
+        sources: Output of ``list_sources``.
+
+    Returns:
+        The warnings; empty when every source is reachable.
+    """
+    return [
+        f"Source {s['name']!r} is offline ({s['path']} is missing); its {s['files']} "
+        "entries are kept. Check the folder (drive, OneDrive sign-in) and, if it is gone "
+        "for good, run `check` with prune_offline."
+        for s in sources
+        if not s["available"] and s["files"]
+    ]
+
+
+def _build_llama_embedder(model: str, path: Path) -> Embedder:
+    """Build the production embedder.
+
+    Args:
+        model: The model URI.
+        path: Its GGUF file.
+
+    Returns:
+        A llama.cpp embedder.
+    """
+    return LlamaEmbedder(model=model, model_path=path)

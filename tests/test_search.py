@@ -138,11 +138,18 @@ def test_read_document_refuses_symlink_out_of_collection(tmp_path: Path) -> None
         read_document(layout, "notes/link.md")
 
 
+def test_read_document_refuses_source_documents_which_are_read_live(tmp_path: Path) -> None:
+    layout = _layout(tmp_path)
+
+    with pytest.raises(DocumentNotFoundError, match=r"not a file in the store; it is read live"):
+        read_document(layout, "mirror/docs/a.txt.md")
+
+
 def test_read_document_truncates_huge_files(tmp_path: Path) -> None:
     layout = _layout(tmp_path)
-    (layout.mirror / "big.md").write_text("x" * (MAX_DOCUMENT_CHARS + 10), encoding="utf-8")
+    (layout.notes / "big.md").write_text("x" * (MAX_DOCUMENT_CHARS + 10), encoding="utf-8")
 
-    document = read_document(layout, "mirror/big.md")
+    document = read_document(layout, "notes/big.md")
 
     assert document.truncated is True
     assert len(document.content) == MAX_DOCUMENT_CHARS

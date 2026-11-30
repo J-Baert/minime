@@ -1,7 +1,7 @@
 """Ingest pipeline behaviour through ``run_ingest``, on real files in ``tmp_path``.
 
-Fast tests use small text files with real markitdown. The ``slow`` tests run the
-synthetic mixed sample set in ``tests/data/samples``.
+Fast tests use small text files with real markitdown and a fake embedder. The
+``slow`` tests run the synthetic mixed sample set in ``tests/data/samples``.
 """
 
 from __future__ import annotations
@@ -14,13 +14,14 @@ from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath
 
 import pytest
-import yaml
 
+from helpers import FakeEmbedder
 from minime.config import Config, ExternalServices, Source
-from minime.errors import PathGuardError, SourceError
+from minime.docindex.live import LiveReader
+from minime.docindex.store import DocIndex
+from minime.errors import SourceError
 from minime.ingest.convert import Conversion, Converter
-from minime.ingest.manifest import load_manifest
-from minime.ingest.pipeline import IngestReport, SourceReport, run_ingest
+from minime.ingest.pipeline import IngestReport, SourceReport, embed_pending, run_ingest
 from minime.paths import DataLayout, build_layout
 
 _SAMPLES = Path(__file__).parent / "data" / "samples"
@@ -32,6 +33,10 @@ def _layout(tmp_path: Path) -> DataLayout:
     for directory in layout.directories:
         directory.mkdir(parents=True, exist_ok=True)
     return layout
+
+
+def _index(layout: DataLayout) -> DocIndex:
+    return DocIndex(layout.doc_index_file, root=layout.state)
 
 
 def _source_folder(tmp_path: Path, files: dict[str, str] | None = None) -> Path:
@@ -47,13 +52,17 @@ def _config(folder: Path, *, name: str = "docs", **source_fields: object) -> Con
     return Config(sources=(Source.model_validate({"name": name, "path": folder, **source_fields}),))
 
 
+def _run(layout: DataLayout, config: Config, **kwargs: object) -> IngestReport:
+    index = kwargs.pop("index", None) or _index(layout)
+    return run_ingest(layout, config, index=index, clock=lambda: _AT, **kwargs)  # type: ignore[arg-type]
+
+
 def _ingest(layout: DataLayout, config: Config, **kwargs: object) -> SourceReport:
-    report = run_ingest(layout, config, clock=lambda: _AT, **kwargs)  # type: ignore[arg-type]
-    return report.sources[0]
+    return _run(layout, config, **kwargs).sources[0]
 
 
-def _front_matter(path: Path) -> dict[str, object]:
-    return yaml.safe_load(path.read_text(encoding="utf-8").split("---\n", 2)[1])
+def _paths(layout: DataLayout, source: str = "docs") -> list[str]:
+    return [record.rel_path for record in _index(layout).records(source)]
 
 
 def _snapshot(folder: Path) -> dict[str, tuple[bytes, int]]:
@@ -64,21 +73,51 @@ def _snapshot(folder: Path) -> dict[str, tuple[bytes, int]]:
     }
 
 
+def _data_folder_bytes(layout: DataLayout) -> bytes:
+    return b"".join(p.read_bytes() for p in sorted(layout.root.rglob("*")) if p.is_file())
+
+
 # --- first run and change detection ------------------------------------------
 
 
-def test_first_run_mirrors_every_file_with_front_matter(tmp_path: Path) -> None:
+def test_first_run_indexes_every_file_without_keeping_a_copy(tmp_path: Path) -> None:
     layout = _layout(tmp_path)
-    folder = _source_folder(tmp_path)
+    folder = _source_folder(
+        tmp_path, {"a.txt": "Het geheime voorstel ligt bij de klant.", "sub/b.txt": "Beta tekst."}
+    )
+    index = _index(layout)
 
-    report = _ingest(layout, _config(folder))
+    report = _ingest(layout, _config(folder), index=index, embedder=FakeEmbedder())
 
     assert report.count("converted", "ok") == 2
-    mirror_doc = layout.mirror / "docs" / "sub" / "b.txt.md"
-    front = _front_matter(mirror_doc)
-    assert front["source_path"] == str(folder.resolve() / "sub" / "b.txt")
-    assert front["status"] == "ok"
-    assert "# b.txt\n\nBeta tekst." in mirror_doc.read_text(encoding="utf-8")
+    assert [r.rel_path for r in index.records("docs")] == ["a.txt", "sub/b.txt"]
+    assert [r.source for r in index.search_keyword("voorstel", limit=5)] == ["docs"]
+    index.close()
+    stored = _data_folder_bytes(layout)
+    assert b"geheime voorstel ligt" not in stored
+    assert b"Beta tekst" not in stored
+    assert not layout.mirror.exists()
+
+
+def test_without_embedder_documents_are_keyword_only_until_embed_pending(tmp_path: Path) -> None:
+    layout = _layout(tmp_path)
+    folder = _source_folder(tmp_path)
+    index = _index(layout)
+    embedder = FakeEmbedder()
+    _ingest(layout, _config(folder), index=index)
+    reader = LiveReader(
+        layout, build_converter=lambda: Converter(ExternalServices()), clock=lambda: _AT
+    )
+
+    pending_before = len(index.needs_embedding(embedder.model))
+    done = embed_pending(
+        index, folders={"docs": folder.resolve()}, reader=reader, embedder=embedder
+    )
+
+    assert pending_before == 2
+    assert done == 2
+    assert index.needs_embedding(embedder.model) == ()
+    assert index.vector_table(embedder.model).matrix.shape == (2, embedder.dim)
 
 
 def test_second_run_without_changes_converts_nothing(tmp_path: Path) -> None:
@@ -97,15 +136,13 @@ def test_touched_but_identical_file_is_refreshed_not_converted(tmp_path: Path) -
     folder = _source_folder(tmp_path)
     config = _config(folder)
     _ingest(layout, config)
-    mirror_doc = layout.mirror / "docs" / "a.txt.md"
-    before = mirror_doc.read_bytes()
     os.utime(folder / "a.txt", ns=(1_000_000_000, 1_000_000_000))
 
     report = _ingest(layout, config)
 
     assert report.count("refreshed") == 1
     assert report.count("converted") == 0
-    assert mirror_doc.read_bytes() == before
+    assert _index(layout).record("docs", "a.txt").mtime_ns == 1_000_000_000  # type: ignore[union-attr]
     assert _ingest(layout, config).n_unchanged == 2
 
 
@@ -119,7 +156,7 @@ def test_edited_file_is_converted_again(tmp_path: Path) -> None:
     report = _ingest(layout, config)
 
     assert [o.rel_path for o in report.outcomes] == ["a.txt"]
-    assert "nu langer" in (layout.mirror / "docs" / "a.txt.md").read_text(encoding="utf-8")
+    assert [r.rel_path for r in _index(layout).search_keyword("langer", limit=5)] == ["a.txt"]
 
 
 def test_force_converts_unchanged_files(tmp_path: Path) -> None:
@@ -133,7 +170,7 @@ def test_force_converts_unchanged_files(tmp_path: Path) -> None:
 # --- deletes -----------------------------------------------------------------
 
 
-def test_deleted_file_loses_mirror_and_empty_folder(tmp_path: Path) -> None:
+def test_deleted_file_loses_its_entry(tmp_path: Path) -> None:
     layout = _layout(tmp_path)
     folder = _source_folder(tmp_path)
     config = _config(folder)
@@ -143,22 +180,21 @@ def test_deleted_file_loses_mirror_and_empty_folder(tmp_path: Path) -> None:
     report = _ingest(layout, config)
 
     assert report.count("deleted") == 1
-    assert not (layout.mirror / "docs" / "sub").exists()
-    assert "sub/b.txt" not in load_manifest(layout.manifest_file).sources["docs"]
+    assert _paths(layout) == ["a.txt"]
+    assert _index(layout).search_keyword("beta", limit=5) == ()
 
 
-def test_source_removed_from_config_loses_its_mirror(tmp_path: Path) -> None:
+def test_source_removed_from_config_loses_its_entries(tmp_path: Path) -> None:
     layout = _layout(tmp_path)
     _ingest(layout, _config(_source_folder(tmp_path)))
 
-    report = run_ingest(layout, Config(), clock=lambda: _AT)
+    report = _run(layout, Config())
 
     assert report == IngestReport(sources=(), removed_sources=("docs",))
-    assert not (layout.mirror / "docs").exists()
-    assert load_manifest(layout.manifest_file).sources == {}
+    assert _index(layout).source_names() == ()
 
 
-def test_missing_source_folder_keeps_mirror_and_manifest(tmp_path: Path) -> None:
+def test_missing_source_folder_keeps_entries(tmp_path: Path) -> None:
     layout = _layout(tmp_path)
     folder = _source_folder(tmp_path)
     config = _config(folder)
@@ -168,28 +204,26 @@ def test_missing_source_folder_keeps_mirror_and_manifest(tmp_path: Path) -> None
     report = _ingest(layout, config)
 
     assert report.available is False
-    assert (layout.mirror / "docs" / "a.txt.md").exists()
-    assert len(load_manifest(layout.manifest_file).sources["docs"]) == 2
+    assert _paths(layout) == ["a.txt", "sub/b.txt"]
 
 
-def test_stray_mirror_file_is_swept(tmp_path: Path) -> None:
+def test_legacy_mirror_and_manifest_are_deleted(tmp_path: Path) -> None:
     layout = _layout(tmp_path)
-    config = _config(_source_folder(tmp_path))
-    _ingest(layout, config)
-    stray = layout.mirror / "docs" / "old" / "gone.pdf.md"
-    stray.parent.mkdir()
-    stray.write_text("stale", encoding="utf-8")
+    legacy = layout.mirror / "docs" / "a.txt.md"
+    legacy.parent.mkdir(parents=True)
+    legacy.write_text("old copy", encoding="utf-8")
+    layout.manifest_file.write_text("{}", encoding="utf-8")
 
-    report = _ingest(layout, config)
+    _ingest(layout, _config(_source_folder(tmp_path)))
 
-    assert report.n_swept == 1
-    assert not stray.parent.exists()
+    assert not layout.mirror.exists()
+    assert not layout.manifest_file.exists()
 
 
 # --- selection and errors ----------------------------------------------------
 
 
-def test_include_and_exclude_patterns_limit_what_is_mirrored(tmp_path: Path) -> None:
+def test_include_and_exclude_patterns_limit_what_is_indexed(tmp_path: Path) -> None:
     layout = _layout(tmp_path)
     folder = _source_folder(
         tmp_path, {"keep.md": "k", "skip.txt": "s", "archive/old.md": "o", ".hidden/x.md": "h"}
@@ -197,22 +231,21 @@ def test_include_and_exclude_patterns_limit_what_is_mirrored(tmp_path: Path) -> 
 
     _ingest(layout, _config(folder, include=["*.md"], exclude=["archive/**"]))
 
-    mirrored = sorted(p.relative_to(layout.mirror).as_posix() for p in layout.mirror.rglob("*.md"))
-    assert mirrored == ["docs/keep.md.md"]
+    assert _paths(layout) == ["keep.md"]
 
 
 def test_unknown_source_name_raises(tmp_path: Path) -> None:
     layout = _layout(tmp_path)
 
     with pytest.raises(SourceError, match=r"Unknown source\(s\) \['nope'\]"):
-        run_ingest(layout, _config(_source_folder(tmp_path)), only=["nope"])
+        _run(layout, _config(_source_folder(tmp_path)), only=["nope"])
 
 
 def test_source_inside_data_folder_raises(tmp_path: Path) -> None:
     layout = _layout(tmp_path)
 
     with pytest.raises(SourceError, match=r"inside the minime data folder"):
-        run_ingest(layout, _config(layout.store))
+        _run(layout, _config(layout.store))
 
 
 def test_source_containing_data_folder_skips_it(tmp_path: Path) -> None:
@@ -222,10 +255,12 @@ def test_source_containing_data_folder_skips_it(tmp_path: Path) -> None:
 
     _ingest(layout, _config(tmp_path, name="all"))
 
-    assert sorted(load_manifest(layout.manifest_file).sources["all"]) == ["top.txt"]
+    assert _paths(layout, "all") == ["top.txt"]
 
 
-def test_failed_conversion_is_mirrored_and_not_retried_until_changed(tmp_path: Path) -> None:
+def test_failed_conversion_is_indexed_by_name_and_not_retried_until_changed(
+    tmp_path: Path,
+) -> None:
     layout = _layout(tmp_path)
     folder = _source_folder(tmp_path, {"a.txt": "ok"})
     (folder / "broken.pdf").write_bytes(b"%PDF-1.7\n" + bytes(range(256)) * 4)
@@ -236,7 +271,8 @@ def test_failed_conversion_is_mirrored_and_not_retried_until_changed(tmp_path: P
 
     assert first.count("converted", "failed") == 1
     assert first.count("converted", "ok") == 1
-    assert _front_matter(layout.mirror / "docs" / "broken.pdf.md")["status"] == "failed"
+    assert _index(layout).record("docs", "broken.pdf").status == "failed"  # type: ignore[union-attr]
+    assert [r.rel_path for r in _index(layout).search_keyword("broken", limit=5)] == ["broken.pdf"]
     assert second.outcomes == ()
 
 
@@ -254,23 +290,11 @@ def test_ingest_never_modifies_sources_or_writes_outside_data_folder(tmp_path: P
     os.utime(folder / "a.txt", ns=(5, 5))
     touched = _snapshot(folder)
     _ingest(layout, config, force=True)
-    run_ingest(layout, Config(), clock=lambda: _AT)  # removal path too
+    _run(layout, Config())  # removal path too
 
     assert _snapshot(folder) == touched
     assert set(touched) == set(outside_before)
     assert sorted(p.name for p in tmp_path.iterdir()) == siblings_before
-
-
-def test_mirror_symlinked_outside_is_refused(tmp_path: Path) -> None:
-    layout = _layout(tmp_path)
-    outside = tmp_path / "outside"
-    outside.mkdir()
-    layout.mirror.rmdir()
-    layout.mirror.symlink_to(outside)
-
-    with pytest.raises(PathGuardError, match=r"outside the data folder"):
-        run_ingest(layout, _config(_source_folder(tmp_path)), clock=lambda: _AT)
-    assert list(outside.iterdir()) == []
 
 
 class _FakeTranscribingConverter(Converter):
@@ -296,9 +320,9 @@ def test_external_service_use_is_logged_and_labelled(tmp_path: Path) -> None:
             "subject": str(folder.resolve() / "call.txt"),
         }
     ]
-    front = _front_matter(layout.mirror / "docs" / "call.txt.md")
-    assert front["external_services"] == ["audio_transcription"]
-    assert front["qmd"]["metadata"]["uses_external_services"] is True  # type: ignore[index]
+    record = _index(layout).record("docs", "call.txt")
+    assert record is not None
+    assert record.external_services == ("audio_transcription",)
 
 
 def test_local_only_ingest_writes_no_external_calls_log(tmp_path: Path) -> None:
@@ -319,7 +343,7 @@ def _sample_folder(tmp_path: Path) -> Path:
 
 
 @pytest.mark.slow
-def test_mixed_folder_is_mirrored_and_second_run_only_processes_changes(tmp_path: Path) -> None:
+def test_mixed_folder_is_indexed_and_second_run_only_processes_changes(tmp_path: Path) -> None:
     layout = _layout(tmp_path)
     folder = _sample_folder(tmp_path)
     config = _config(folder)
@@ -344,13 +368,13 @@ def test_mixed_folder_is_mirrored_and_second_run_only_processes_changes(tmp_path
 
 
 @pytest.mark.slow
-def test_mail_mirror_heading_is_the_subject(tmp_path: Path) -> None:
+def test_mail_is_findable_by_its_subject(tmp_path: Path) -> None:
     layout = _layout(tmp_path)
 
     _ingest(layout, _config(_sample_folder(tmp_path)))
 
-    text = (layout.mirror / "docs" / "offerte.msg.md").read_text(encoding="utf-8")
-    assert text.split("---\n", 2)[2].startswith("\n# Offerte Gamma \u2013 versie 2\n")
+    hits = _index(layout).search_keyword("Offerte Gamma versie", limit=3)
+    assert hits[0].rel_path == "offerte.msg"
 
 
 @pytest.mark.slow

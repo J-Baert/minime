@@ -47,6 +47,8 @@ INDEX_CONFIG_FILENAME = "index.yml"
 QMD_CONFIG_DIRNAME = "qmd-config"
 EMBEDDED_MODEL_FILENAME = "embedded-model.txt"
 COLLECTION_MASK = "**/*.md"
+LEGACY_COLLECTIONS = ("mirror",)
+"""Collections earlier versions kept in qmd; removed on the next reindex."""
 CLOSED_HF_ENDPOINT = "http://127.0.0.1:9"
 """Port 9 (discard) is closed on macOS: a stray model download fails at once, locally."""
 _CLI_TIMEOUT_S = 600
@@ -230,10 +232,12 @@ class QmdCli:
         return True
 
     def ensure_collections(self) -> tuple[str, ...]:
-        """Register the ``mirror``, ``notes`` and ``skills`` collections where missing.
+        """Register the ``notes`` and ``skills`` collections where missing.
 
         A collection that points at the wrong folder (e.g. after the data folder
-        moved) is removed and added again.
+        moved) is removed and added again. The ``mirror`` collection of earlier
+        versions is removed, and ``qmd cleanup`` then drops the text qmd kept of it
+        and vacuums the database, so no copy is left in free pages.
 
         Returns:
             Names of the collections that were (re)added.
@@ -241,6 +245,12 @@ class QmdCli:
         self.ensure_index()
         config = read_index_config(self._layout)
         existing = config.collections if config else {}
+        legacy = [name for name in LEGACY_COLLECTIONS if name in existing]
+        for name in legacy:
+            logger.info("Removing qmd collection %s; documents are indexed by minime now", name)
+            self.run("collection", "remove", name)
+        if legacy:
+            self.run("cleanup")
         added = []
         for name, folder in self._layout.collections.items():
             current = existing.get(name)

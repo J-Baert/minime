@@ -29,7 +29,7 @@ from markitdown import DocumentConverter, DocumentConverterResult, StreamInfo
 from markitdown.converters import HtmlConverter, OutlookMsgConverter
 
 MAIL_CONVERTER_VERSION = 1
-"""Bump when the rendered mail text changes, so mirrored mails are converted again."""
+"""Bump when the rendered mail text changes, so indexed mails are converted again."""
 MAIL_EXTENSIONS = frozenset({".msg", ".eml"})
 _EML_MIME_TYPES = ("message/rfc822",)
 _FILETIME_EPOCH = datetime(1601, 1, 1, tzinfo=UTC)
@@ -73,7 +73,7 @@ class MailAddress:
 
 @dataclass(frozen=True, slots=True)
 class MailMessage:
-    """The parts of a mail that minime mirrors.
+    """The parts of a mail that minime indexes.
 
     Attributes:
         subject: Subject line; may be empty.
@@ -97,7 +97,7 @@ class MailMessage:
 def render_mail(message: MailMessage) -> str:
     """Render a mail as markdown: a header block, then the body. Pure.
 
-    The subject is not repeated: the mirror writer turns it into the first heading.
+    The subject is not repeated: it becomes the document's title (first heading in ``get``).
 
     Args:
         message: The parsed mail.

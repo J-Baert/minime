@@ -2,7 +2,7 @@
 
 Jobs are keyed: submitting a key that is already waiting is a no-op, so a burst of
 file events or repeated tool calls collapses into one run. Running every job on
-one thread also serialises all mirror and index writes.
+one thread also serialises all index writes.
 """
 
 from __future__ import annotations

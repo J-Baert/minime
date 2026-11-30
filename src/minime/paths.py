@@ -6,6 +6,7 @@ import logging
 import logging.handlers
 import os
 import shutil
+import sqlite3
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TextIO
@@ -15,13 +16,15 @@ from minime.errors import PathGuardError
 DEFAULT_ROOT = Path("~/minime")
 CONFIG_FILENAME = "config.yaml"
 MANIFEST_FILENAME = "manifest.json"
+DOC_INDEX_FILENAME = "docindex.sqlite"
 EXTERNAL_CALLS_FILENAME = "external-calls.log"
 PRIVATE_UMASK = 0o077
 """umask for minime and its child processes: new files 0600, new folders 0700."""
 PRIVATE_DIR_MODE = 0o700
 _GROUP_OTHER_BITS = 0o077
 COLLECTION_NAMES = ("mirror", "notes", "skills")
-"""Search collections; each maps to one folder of the data layout."""
+"""Search collections. ``mirror`` is the source documents, served from minime's own
+index and read live from the originals; ``notes`` and ``skills`` are folders in the store."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -30,14 +33,15 @@ class DataLayout:
 
     Attributes:
         root: The data folder itself (``~/minime`` by default).
-        mirror: markitdown output of the sources; rebuildable, not in git.
+        mirror: Legacy folder of converted copies (before phase 9); only ever deleted.
         store: Git repository holding everything agents and the user write.
         notes: Knowledge notes inside the store.
         skills: Skill library (``SKILL.md`` packages) inside the store.
         agents: Subagent definitions (one ``<name>.md`` each) inside the store.
         state: Manifest, logs and the search index.
         config_file: The hand-editable ``config.yaml``.
-        manifest_file: Per-source-file conversion record (``state/manifest.json``).
+        manifest_file: Legacy conversion record (before phase 9); only ever deleted.
+        doc_index_file: minime's own index of the source documents (no text).
         external_calls_log: One JSON line per call to an external service.
     """
 
@@ -50,6 +54,7 @@ class DataLayout:
     state: Path
     config_file: Path
     manifest_file: Path
+    doc_index_file: Path
     external_calls_log: Path
 
     @property
@@ -61,7 +66,6 @@ class DataLayout:
         """
         return (
             self.root,
-            self.mirror,
             self.store,
             self.notes,
             self.skills,
@@ -71,12 +75,12 @@ class DataLayout:
 
     @property
     def collections(self) -> dict[str, Path]:
-        """Return the folder behind each search collection.
+        """Return the folder behind each collection that lives in the store (indexed by qmd).
 
         Returns:
-            Mapping of collection name (``mirror``, ``notes``, ``skills``) to folder.
+            Mapping of collection name (``notes``, ``skills``) to folder.
         """
-        return {"mirror": self.mirror, "notes": self.notes, "skills": self.skills}
+        return {"notes": self.notes, "skills": self.skills}
 
 
 def build_layout(root: Path) -> DataLayout:
@@ -101,6 +105,7 @@ def build_layout(root: Path) -> DataLayout:
         state=state,
         config_file=resolved / CONFIG_FILENAME,
         manifest_file=state / MANIFEST_FILENAME,
+        doc_index_file=state / DOC_INDEX_FILENAME,
         external_calls_log=state / EXTERNAL_CALLS_FILENAME,
     )
 
@@ -229,6 +234,30 @@ def open_log_handler_inside(
     return logging.handlers.RotatingFileHandler(
         target, maxBytes=max_bytes, backupCount=backups, encoding="utf-8"
     )
+
+
+def open_database_inside(path: Path, *, root: Path) -> sqlite3.Connection:
+    """Open (or create) an SQLite database, after the path guard has approved it.
+
+    ``secure_delete`` is switched on, so SQLite overwrites deleted content with
+    zeros instead of leaving it in free pages.
+
+    Args:
+        path: The database file, absolute or relative to ``root``.
+        root: The folder the target must stay inside.
+
+    Returns:
+        A connection usable from several threads; the caller serialises access.
+
+    Raises:
+        PathGuardError: If the target resolves outside ``root``.
+    """
+    target = resolve_inside(path, root=root)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    connection = sqlite3.connect(target, check_same_thread=False, isolation_level=None)
+    connection.execute("PRAGMA secure_delete = ON")
+    connection.execute("PRAGMA foreign_keys = ON")
+    return connection
 
 
 def is_private(path: Path) -> bool:

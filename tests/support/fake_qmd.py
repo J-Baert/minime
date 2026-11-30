@@ -6,7 +6,7 @@ QMD_TRUST_LOCAL_CONFIG) as a JSON line in
 
 - ``init``: writes ``$PWD/.qmd/index.yml`` with three ``hf:`` models.
 - ``collection add <path> --name N --mask M`` / ``collection remove N``: edit index.yml.
-- ``update`` / ``embed``: succeed.
+- ``update`` / ``embed`` / ``cleanup``: succeed.
 - ``pull``: behaviour from ``$FAKE_QMD_PULL``: ``ok`` creates the files of the models
   named in index.yml in
   ``$XDG_CACHE_HOME/qmd/models``, ``stall`` sleeps, ``spin`` redraws a spinner
@@ -80,7 +80,7 @@ def main(argv: list[str]) -> int:
             data["collections"].pop(argv[2])
         index.write_text(yaml.safe_dump(data))
         return 0
-    if command in (["update"], ["embed"]):
+    if command in (["update"], ["embed"], ["cleanup"]):
         return 0
     if command == ["pull"]:
         return _pull(os.environ.get("FAKE_QMD_PULL", "ok"), index)

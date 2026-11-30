@@ -46,7 +46,7 @@ _MAX_ID_CHARS = 80
 
 @dataclass(frozen=True, slots=True)
 class NoteSource:
-    """A mirrored document a note was written from.
+    """A source document a note was written from.
 
     Attributes:
         uri: ``qmd://mirror/<path>`` (canonical, not percent-encoded).
@@ -70,7 +70,7 @@ class Note:
         created: When the note was created (aware).
         updated: When the note was last changed (aware).
         body: Markdown content below the heading.
-        sources: Mirrored documents the note was written from.
+        sources: Source documents the note was written from.
     """
 
     id: str
@@ -99,7 +99,7 @@ def build_note(
         tags: Tags; normalised to lower case, duplicates removed.
         taken_ids: Ids already used by other notes.
         now: Creation time (aware).
-        sources: Mirrored documents the note was written from.
+        sources: Source documents the note was written from.
 
     Returns:
         The note.

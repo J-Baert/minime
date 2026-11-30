@@ -29,7 +29,7 @@ def _layout(tmp_path: Path) -> DataLayout:
     return layout
 
 
-def test_ensure_collections_creates_local_index_and_three_collections(
+def test_ensure_collections_creates_local_index_with_notes_and_skills(
     tmp_path: Path, fake_qmd: FakeQmd
 ) -> None:
     layout = _layout(tmp_path)
@@ -38,11 +38,30 @@ def test_ensure_collections_creates_local_index_and_three_collections(
     added = cli.ensure_collections()
     again = cli.ensure_collections()
 
-    assert added == ("mirror", "notes", "skills")
+    assert added == ("notes", "skills")
     assert again == ()
     config = read_index_config(layout)
     assert config is not None
     assert config.collections == dict(layout.collections.items())
+
+
+def test_legacy_mirror_collection_is_removed_and_qmd_cleaned_up(
+    tmp_path: Path, fake_qmd: FakeQmd
+) -> None:
+    """qmd kept the text of every mirrored document; cleanup drops it and vacuums."""
+    layout = _layout(tmp_path)
+    cli = QmdCli(layout, executable=fake_qmd.executable)
+    cli.ensure_index()
+    cli.run("collection", "add", str(layout.mirror), "--name", "mirror", "--mask", "**/*.md")
+
+    cli.ensure_collections()
+
+    commands = [c["argv"] for c in fake_qmd.calls()]
+    assert ["collection", "remove", "mirror"] in commands
+    assert commands.index(["cleanup"]) > commands.index(["collection", "remove", "mirror"])
+    config = read_index_config(layout)
+    assert config is not None
+    assert sorted(config.collections) == ["notes", "skills"]
 
 
 def test_every_qmd_call_runs_in_state_with_matching_pwd_and_closed_hf_endpoint(
@@ -142,9 +161,8 @@ def test_real_qmd_indexes_locally_and_finds_document_by_keyword(
     """Proves the index stays in state/: qmd's global config dir is redirected and stays empty."""
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "global-config"))
     layout = _layout(tmp_path)
-    (layout.mirror / "Mijn Docs").mkdir()
-    (layout.mirror / "Mijn Docs" / "Plan X.docx.md").write_text(
-        "---\nsource: docs\n---\n\n# Plan X\n\nDe datamigratie start in maart.\n", encoding="utf-8"
+    (layout.notes / "Plan X.md").write_text(
+        "---\ntitle: Plan X\n---\n\n# Plan X\n\nDe datamigratie start in maart.\n", encoding="utf-8"
     )
     cli = QmdCli(layout)
     cli.ensure_collections()
@@ -158,14 +176,14 @@ def test_real_qmd_indexes_locally_and_finds_document_by_keyword(
     finally:
         search.stop()
 
-    assert [r["file"] for r in payload["results"]] == ["mirror/Mijn Docs/Plan X.docx.md"]
+    assert [r["file"] for r in payload["results"]] == ["notes/Plan X.md"]
     assert (layout.state / ".qmd" / "index.yml").is_file()
     assert not (tmp_path / "global-config").exists()
 
 
 @pytest.mark.slow
 @requires_qmd
-def test_real_qmd_keeps_indexing_mirror_after_embed_model_change(
+def test_real_qmd_keeps_indexing_notes_after_embed_model_change(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """qmd re-arms its trust gate when a local model URI changes; minime must stay trusted.
@@ -178,7 +196,7 @@ def test_real_qmd_keeps_indexing_mirror_after_embed_model_change(
     cli = QmdCli(layout)
     cli.ensure_collections()
     cli.ensure_embed_model(_OTHER_MODEL)
-    (layout.mirror / "a.md").write_text("# A\n\nverlof\n", encoding="utf-8")
+    (layout.notes / "a.md").write_text("# A\n\nverlof\n", encoding="utf-8")
 
     output = cli.run("update")
 

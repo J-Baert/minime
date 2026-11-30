@@ -23,12 +23,12 @@ DEFAULT_EMBED_MODEL = "hf:ggml-org/embeddinggemma-300M-GGUF/embeddinggemma-300M-
 """qmd's own default. It matched or beat Qwen3-Embedding-0.6B on cross-lingual NL/EN/FR/DE
 queries at half the size; see PLAN.md Q6. Re-check on real documents."""
 SOURCE_NAME_PATTERN = r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$"
-"""Source names double as folder names under ``mirror/``, so they are kept filesystem-safe."""
+"""Source names appear in document uris (``qmd://mirror/<source>/…``); kept filesystem-safe."""
 
 _HEADER = """\
 # minime configuration.
 # External services are OFF by default. Turning one on sends the affected files' content
-# to that service; every call is labelled in the mirror front-matter and logged in
+# to that service; every call is labelled per document (shown by get) and logged in
 # state/external-calls.log.
 """
 
@@ -63,7 +63,7 @@ class ExternalServices(BaseModel):
 
 
 class Source(BaseModel):
-    """One read-only folder that minime mirrors and indexes.
+    """One read-only folder that minime indexes.
 
     ``include`` and ``exclude`` hold glob patterns. A pattern without ``/`` matches
     a file name anywhere in the folder; a pattern with ``/`` matches the path
@@ -105,7 +105,7 @@ class ServerSettings(BaseModel):
 
 
 class SyncSettings(BaseModel):
-    """How ``minime serve`` keeps the mirror fresh: a file watcher plus a nightly rescan."""
+    """How ``minime serve`` keeps the index fresh: a file watcher plus a nightly rescan."""
 
     model_config = ConfigDict(frozen=True, extra="forbid")
 
@@ -158,7 +158,7 @@ class Config(BaseModel):
 
     @model_validator(mode="after")
     def check_source_names_unique(self) -> Config:
-        """Check that no two sources share a name, since a name is a mirror folder.
+        """Check that no two sources share a name, since a name is part of every document uri.
 
         Returns:
             The validated config.

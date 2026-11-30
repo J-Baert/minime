@@ -1,4 +1,4 @@
-"""Keep the mirror and the index fresh: file watcher, startup rescan and nightly rescan.
+"""Keep the index fresh: file watcher, startup rescan and nightly rescan.
 
 - **Watcher:** every source folder and ``store/`` are watched. Events are routed to
   a source (or to the store) and debounced, so a burst of saves becomes one job.

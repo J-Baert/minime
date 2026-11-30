@@ -71,7 +71,7 @@ class NoteBook:
             title: The note's title; its id is derived from it.
             content: Markdown body.
             tags: Tags.
-            sources: Mirrored documents the note was written from.
+            sources: Source documents the note was written from.
             reason: Why the note is added.
             profile: Client profile making the change.
 

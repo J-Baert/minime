@@ -23,6 +23,7 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse
 from starlette.routing import BaseRoute, Route
 
+from minime.docindex.check import summarise_check
 from minime.errors import MinimeError
 from minime.search import SearchMode
 from minime.service import Minime
@@ -34,9 +35,11 @@ _ToolFn = TypeVar("_ToolFn", bound=Callable[..., Any])
 INSTRUCTIONS = """\
 minime is the user's personal knowledge layer, running on their own machine.
 
-- search: find knowledge in the user's mirrored documents (collection 'mirror'), their \
+- search: find knowledge in the user's source documents (collection 'mirror'), their \
 notes ('notes') and skills ('skills'). Use mode 'hybrid' by default, 'keyword' for exact \
-names or codes. Then call get with a result's uri to read the whole document.
+names or codes. Then call get with a result's uri to read the whole document. minime keeps \
+no copy of source documents: get reads the original live, so it fails when the original \
+is gone, and a cloud-only OneDrive/iCloud file is downloaded first.
 - Sources: when the user asks to index a folder, call add_source with its path. minime \
 only ever reads source folders; it never changes, moves or deletes the user's files. \
 add_source and remove_source return a change_id; revert undoes them.
@@ -55,7 +58,11 @@ follow it. create_skill / update_skill / delete_skill maintain them (versioned l
 Code, linked agents are already available as subagent types. Elsewhere, get_agent and give its \
 prompt to a subagent (or follow it yourself) for that task. create_agent / update_agent / \
 delete_agent maintain them (versioned like notes).
-- status shows what is indexed, running jobs, and which external services are switched on.
+- status shows what is indexed, running jobs, and which external services are switched on. \
+If status lists warnings (e.g. a source folder is offline), tell the user.
+- check_documents removes index entries whose original is gone or unreadable. A source \
+whose whole folder is missing is only reported: tell the user and let them check it first; \
+only pass prune_offline=true after they confirm the folder is gone for good.
 """
 
 
@@ -192,7 +199,7 @@ def _register_knowledge_tools(server: MCPServer, service: Minime, *, profile: st
 
     @_tool(server)
     def ingest(source: str | None = None, force: bool = False) -> dict[str, Any]:
-        """Re-scan one source (or all) and update the mirror and index in the background.
+        """Re-scan one source (or all) and update the index in the background.
 
         Args:
             source: Source name; all sources when omitted.
@@ -205,12 +212,37 @@ def _register_knowledge_tools(server: MCPServer, service: Minime, *, profile: st
 
     @_tool(server)
     def reindex() -> dict[str, Any]:
-        """Refresh the search index from the mirror, notes and skills in the background.
+        """Refresh the search index from the documents, notes and skills in the background.
 
         Returns:
             The queued job.
         """
         return service.schedule_reindex()
+
+    @_tool(server)
+    def check_documents(source: str | None = None, prune_offline: bool = False) -> dict[str, Any]:
+        """Remove index entries whose original was deleted, moved or cannot be read.
+
+        A source whose whole folder is missing (unmounted drive, OneDrive signed out) is
+        only reported, unless prune_offline is true. Ask the user before pruning.
+
+        Args:
+            source: Only this source; all sources when omitted.
+            prune_offline: Also remove the entries of sources whose folder is missing.
+
+        Returns:
+            summary, plus per source: checked, removed (path and reason), changed,
+            cloud_only, offline; and offline_sources that were kept.
+        """
+        report = service.check_now(source, prune_offline=prune_offline)
+        return {
+            "summary": summarise_check(report),
+            "sources": [asdict(s) for s in report.sources],
+            "unconfigured_removed": [
+                {"source": name, "removed": n} for name, n in report.unconfigured_removed
+            ],
+            "offline_sources": [s.name for s in report.offline],
+        }
 
 
 def _register_source_tools(server: MCPServer, service: Minime, *, profile: str) -> None:
@@ -230,7 +262,7 @@ def _register_source_tools(server: MCPServer, service: Minime, *, profile: str) 
         exclude: list[str] | None = None,
         reason: str = "",
     ) -> dict[str, Any]:
-        """Index a folder: register it (read-only) and start mirroring it in the background.
+        """Index a folder: register it (read-only) and start indexing it in the background.
 
         Args:
             folder: Absolute path or '~/...' of the folder to index.
@@ -254,14 +286,14 @@ def _register_source_tools(server: MCPServer, service: Minime, *, profile: str) 
 
     @_tool(server)
     def remove_source(name: str, reason: str = "") -> dict[str, Any]:
-        """Stop indexing a source and delete its mirror copies. Original files are untouched.
+        """Stop indexing a source and delete its index entries. Original files are untouched.
 
         Args:
             name: Source name, from list_sources.
             reason: Optional: why it is removed (shown in history).
 
         Returns:
-            change_id (revert adds the source back and mirrors it again) and what was removed.
+            change_id (revert adds the source back and indexes it again) and what was removed.
         """
         return service.remove_source(name, reason=reason, profile=profile)
 
@@ -299,7 +331,7 @@ def _register_note_tools(server: MCPServer, service: Minime, *, profile: str) ->
             content: The note in markdown.
             reason: Why you add it (shown in history).
             tags: Optional tags, e.g. ['acme', 'meeting'].
-            sources: uris of the mirrored documents you wrote it from (qmd://mirror/...).
+            sources: uris of the source documents you wrote it from (qmd://mirror/...).
                 minime remembers their current state, so list_notes can tell when an
                 original changed and list_documents can tell which documents have a note.
 
@@ -400,7 +432,7 @@ def _register_note_tools(server: MCPServer, service: Minime, *, profile: str) ->
     def list_documents(
         source: str | None = None, without_notes: bool = False, limit: int = 50, offset: int = 0
     ) -> dict[str, Any]:
-        """List mirrored documents, with the notes written from each one.
+        """List indexed source documents, with the notes written from each one.
 
         Args:
             source: Only documents of this source (see list_sources), e.g. 'inbox'.

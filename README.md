@@ -2,8 +2,8 @@
 
 **Your personal knowledge layer.** minime runs on your Mac and makes your own documents, notes and working methods available to AI agents such as Claude, through MCP.
 
-- It **mirrors** folders you choose (Word, PDF, PowerPoint, Excel, Outlook mails, …) into searchable text, and keeps that copy up to date.
-- It **searches** that copy by keyword and by meaning, across Dutch, English, French and German.
+- It **indexes** folders you choose (Word, PDF, PowerPoint, Excel, Outlook mails, …) and keeps the index up to date. It keeps **no copy** of your documents: the index points at the originals, and minime reads them again when an agent opens one.
+- It **searches** them by keyword and by meaning, across Dutch, English, French and German.
 - It keeps **notes** that agents write and maintain for you, **skills** (reusable instructions for agents) and **agents** (subagents Claude Code can delegate to).
 - Every change an agent makes is **versioned** and can be undone.
 
@@ -11,6 +11,7 @@
 
 - **Everything runs on your machine.** Conversion, the search index and the search models are all local. After a one-time model download, search works offline.
 - **Your files are read-only.** minime never changes, moves or deletes anything in the folders you index. It only writes inside its own data folder (`~/minime`).
+- **No copies of your documents.** The index holds where each file is, its words and positions (for keyword search) and vectors (for search by meaning), but not its text. Text is converted in memory when it is needed: for a search snippet or when an agent opens the document. Delete a file and, after the next rescan or `minime check`, nothing of it is left in minime.
 - **Nothing goes to an external service unless you switch it on.** Services such as audio transcription are off by default. When one is on, it shows in `minime status` and every call is logged.
 - **Only programs on your Mac can reach it.** The server listens on `127.0.0.1`, never on the network. The search engine has no port at all: only minime talks to it.
 - **Only you can read the data folder.** minime keeps `~/minime` readable by your user only.
@@ -29,12 +30,12 @@ You need these tools. Check each one with the command after the arrow:
 
 | Tool | Check | Install |
 |---|---|---|
-| git | `git --version` | `xcode-select --install` |
+| git and a C compiler | `git --version` | `xcode-select --install` |
 | uv (Python tool manager) | `uv --version` | `brew install uv`, or see [docs.astral.sh/uv](https://docs.astral.sh/uv/) |
 | Node.js and npm | `npm --version` | `brew install node` |
 | qmd (the search engine) | `qmd --version` | `npm install -g @tobilu/qmd@2.9` |
 
-`uv` downloads Python 3.11 by itself if your Mac doesn't have it.
+`uv` downloads Python 3.11 by itself if your Mac doesn't have it. Installing minime compiles llama.cpp (for search by meaning), which takes one or two minutes and needs the Xcode command-line tools.
 
 ### 2. Install minime
 
@@ -52,7 +53,7 @@ If the shell says `command not found: minime`, run `uv tool update-shell` and op
 minime init
 ```
 
-This creates `~/minime`. It holds the mirror, your notes and skills (in a git repository), the search index and `config.yaml`. Use `--root <folder>` to put it somewhere else.
+This creates `~/minime`. It holds your notes and skills (in a git repository), the search index and `config.yaml`. Use `--root <folder>` to put it somewhere else.
 
 **Don't put it in a cloud-synced folder** (iCloud Drive "Desktop & Documents", OneDrive, Dropbox), or your notes and index would leave your Mac. `init` warns you when that's the case.
 
@@ -76,7 +77,7 @@ minime setup-models --trust-system-certificates
 minime serve
 ```
 
-Leave it running. It answers Claude, keeps the mirror fresh when files change, and rescans everything at startup and every night at 03:00. Stop it with Ctrl-C.
+Leave it running. It answers Claude, keeps the index fresh when files change, and rescans everything at startup and every night at 03:00. Stop it with Ctrl-C.
 
 To **start it automatically at login**, see [Run at login](#run-at-login) below.
 
@@ -117,7 +118,7 @@ Every line should say `ok`. Anything else comes with the command that fixes it. 
 
 Talk to Claude as usual. minime tells Claude which tools it has. For example:
 
-- *"Index my folder ~/Documents/Projects in minime."* The folder is added as a source and mirrored in the background.
+- *"Index my folder ~/Documents/Projects in minime."* The folder is added as a source and indexed in the background.
 - *"What did we agree with ACME about the migration?"* Claude searches minime and reads the matching documents and notes.
 - *"Make a note of what we just decided."* Claude adds a note. Every change has an id and can be undone.
 - *"Undo that."* or *"Show me what changed in my notes this week."*
@@ -165,7 +166,7 @@ Ask Claude to *"create a minime agent that reviews contracts"* to add one; it is
 
 ### Undo
 
-Every write by an agent (to notes, skills, agents or sources) is one git commit in `~/minime/store`, with a change id. Undoing a source removal adds the folder back and mirrors it again.
+Every write by an agent (to notes, skills, agents or sources) is one git commit in `~/minime/store`, with a change id. Undoing a source removal adds the folder back and indexes it again.
 
 ```sh
 minime history            # recent changes: id, who (agent/user), when, why
@@ -188,8 +189,9 @@ Edits you make yourself to notes or skills, in Finder or an editor, are recorded
 | `minime mcp --profile NAME` | stdio bridge to `serve`, for Claude Desktop. |
 | `minime doctor` | Check the installation and say what to fix. |
 | `minime status` | Sources, index, models, jobs, external services (JSON). |
-| `minime source add DIR [--name N]` / `list` / `remove N` | Manage the folders minime mirrors (read-only). |
-| `minime ingest [--source N] [--force]` | Mirror the sources now. `serve` does this by itself. |
+| `minime source add DIR [--name N]` / `list` / `remove N` | Manage the folders minime indexes (read-only). |
+| `minime ingest [--source N] [--force]` | Index the sources now. `serve` does this by itself. |
+| `minime check [--source N] [--prune-offline]` | Remove index entries whose original was deleted, moved or can't be read. A source whose whole folder is missing is only reported; see below. |
 | `minime search "query" [--mode keyword\|semantic\|hybrid]` | Search from the terminal. |
 | `minime history` / `minime revert ID` | List and undo changes to notes and skills. |
 
@@ -200,7 +202,7 @@ Every command takes `--root DIR` if your data folder isn't `~/minime`, and `-v` 
 `~/minime/config.yaml` is read again on every use, so edits to sources and profiles apply without a restart. Changes under `server`, `sync` and `search` need a restart of `serve`.
 
 ```yaml
-sources:                          # folders minime mirrors (read-only)
+sources:                          # folders minime indexes (read-only)
 - name: projects
   path: /Users/you/Documents/Projects
   include: []                     # glob patterns; empty = everything supported
@@ -229,16 +231,24 @@ Supported files: `.pdf .docx .pptx .xlsx .xls .msg .eml .epub .ipynb .txt .md .j
 ```
 ~/minime/
 ├── config.yaml
-├── mirror/        text copies of your sources (rebuilt from the originals when needed)
 ├── store/         git repository
 │   ├── notes/     knowledge notes (markdown)
 │   ├── skills/    skills and routines (SKILL.md folders)
 │   ├── agents/    subagent definitions (<name>.md, Claude Code format)
 │   └── sources/   a log of source changes made through minime (for undo)
-└── state/         search index, manifest, logs, external-calls.log
+└── state/         search indexes (docindex.sqlite: your documents, no text; .qmd/: notes and skills), logs, external-calls.log
 ```
 
 You can read and edit notes and skills directly. minime records your edits as your own changes.
+
+### Broken links and offline folders
+
+Because minime keeps no copies, an indexed file whose original is gone can't be shown any more. `minime check` (also run at startup and every night, and available to agents as `check_documents`) looks at every indexed file without opening it:
+
+- **deleted, moved or unreadable** → its entry is removed;
+- **changed** → kept, and picked up by the next rescan;
+- **cloud-only** (OneDrive or iCloud "free up space") → kept; search finds it without a snippet, and opening it makes OneDrive download it;
+- **the whole source folder is missing** (unplugged drive, OneDrive signed out) → nothing is removed. `minime status` shows a warning, and `minime check` exits with 1. Check the folder first; if it is gone for good, run `minime check --source NAME --prune-offline`.
 
 ---
 
@@ -286,6 +296,7 @@ Start with `minime doctor`. Then:
 | `minime setup-models` hangs or reports a certificate problem | Your network inspects HTTPS. Answer *yes* to the certificate question, or use `--trust-system-certificates`. |
 | Claude doesn't see the minime tools | Is `minime serve` running? (`minime doctor`.) For Claude Desktop, use the full path from `which minime` and restart Desktop. |
 | `Port 8765 on 127.0.0.1 is already in use` | Another program, or a second `minime serve`, uses the port. Stop it, or change `server.port` (and the URL in Claude). |
+| A search result says `[original missing]`, or opening a document fails | The file was deleted or moved. Run `minime check` to clean up, or `minime ingest` to pick up its new location. |
 | A new file isn't found | Give the watcher a few seconds, then check `minime status`: is a job running, did conversion fail? `minime ingest` forces a rescan. |
 | Search only finds exact words | The models are missing: run `minime setup-models`. |
 | Something else | Look in `~/minime/state/logs/minime.log` (minime) and `~/minime/state/qmd-daemon.log` (search engine). Run the command again with `-v`. |
@@ -299,6 +310,8 @@ minime init          # installs new routines and agents; keeps your config, note
 ```
 
 Then restart `minime serve`.
+
+Updating from a version with a `mirror/` folder: the first `serve` or `ingest` deletes `mirror/` and the old copies inside the search index, and indexes your sources again (a folder of 136 Office files and PDFs took about a minute on an M-series Mac).
 
 ## Uninstall
 
