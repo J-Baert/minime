@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import os
 from pathlib import Path
+from threading import Barrier
 
 import pytest
 
@@ -30,17 +32,19 @@ def test_service_requires_initialised_data_folder(tmp_path: Path) -> None:
         Minime(build_layout(tmp_path / "nope"), jobs=JobRunner(inline=True))
 
 
-def test_search_hybrid_with_models_sends_lex_and_vec(tmp_path: Path) -> None:
+def test_search_skills_hybrid_uses_local_index(tmp_path: Path) -> None:
     search = FakeSearch()
     service = build_service(tmp_path, search=search)
+    service.skills.create(
+        "planning", description="plan work", content="Make a plan", reason="test", profile="claude"
+    )
 
-    results = service.search("plan", collection="notes", limit=3)
+    results = service.search("plan", collection="skills", limit=3)
 
     assert results.mode == "hybrid"
     assert results.note == ""
-    assert [h.uri for h in results.hits] == ["qmd://notes/plan.md", "qmd://skills/writing/SKILL.md"]
-    assert [s["type"] for s in search.bodies[0]["searches"]] == ["lex", "vec"]
-    assert search.bodies[0]["collections"] == ["notes"]
+    assert [h.uri for h in results.hits] == ["qmd://skills/planning/SKILL.md"]
+    assert search.bodies == []
 
 
 def test_search_hybrid_without_models_falls_back_to_keyword(tmp_path: Path) -> None:
@@ -51,7 +55,45 @@ def test_search_hybrid_without_models_falls_back_to_keyword(tmp_path: Path) -> N
 
     assert results.mode == "keyword"
     assert "models missing" in results.note
-    assert [s["type"] for s in search.bodies[0]["searches"]] == ["lex"]
+    assert search.bodies == []
+
+
+def test_search_runs_document_and_store_queries_concurrently(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    service = build_service(tmp_path)
+    barrier = Barrier(2, timeout=5)
+
+    def documents(*args: object, **kwargs: object) -> tuple[()]:
+        barrier.wait()
+        return ()
+
+    def store(*args: object, **kwargs: object) -> tuple[()]:
+        barrier.wait()
+        return ()
+
+    monkeypatch.setattr(service.documents, "search", documents)
+    monkeypatch.setattr(service, "_search_store", store)
+    assert service.search("plan", mode="keyword").hits == ()
+
+
+def test_search_sorts_recent_files_within_relevance_buckets(tmp_path: Path) -> None:
+    hits = [{"file": f"notes/{i}.md", "score": 1 - i / 10} for i in range(6)]
+    service = build_service(tmp_path, search=FakeSearch(results=hits))
+    for i in range(6):
+        path = service.layout.notes / f"{i}.md"
+        path.write_text("test", encoding="utf-8")
+        os.utime(path, (1000 + i, 1000 + i))
+
+    service.reindex_now()
+
+    results = service.search("test", mode="keyword", collection="notes")
+
+    assert [hit.relevance_bucket for hit in results.hits] == [1, 1, 1, 1, 1, 2]
+    assert [hit.modified_at for hit in results.hits[:5]] == sorted(
+        [hit.modified_at for hit in results.hits[:5]], reverse=True
+    )
+    assert all(hit.modified_at for hit in results.hits)
 
 
 def test_search_semantic_without_models_raises(tmp_path: Path) -> None:
@@ -61,12 +103,11 @@ def test_search_semantic_without_models_raises(tmp_path: Path) -> None:
         service.search("plan", mode="semantic")
 
 
-def test_search_without_backend_says_start_serve(tmp_path: Path) -> None:
+def test_search_without_backend_uses_local_index(tmp_path: Path) -> None:
     service = build_service(tmp_path)
     bare = Minime(service.layout, jobs=JobRunner(inline=True))
 
-    with pytest.raises(QmdError, match=r"minime serve"):
-        bare.search("x")
+    assert bare.search("x", mode="keyword", collection="skills").hits == ()
 
 
 def test_add_source_registers_and_ingests_then_remove_cleans_up(tmp_path: Path) -> None:
@@ -125,6 +166,29 @@ def test_get_and_multi_get_read_documents_and_report_errors(tmp_path: Path) -> N
 def test_multi_get_limits_batch_size(tmp_path: Path) -> None:
     with pytest.raises(ConfigError, match=r"at most 20 references, got 21"):
         build_service(tmp_path).multi_get(["notes/a.md"] * 21)
+
+
+def test_multi_get_reads_concurrently_and_preserves_order(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from minime.search import Document
+
+    service = build_service(tmp_path)
+    barrier = Barrier(2, timeout=5)
+    calls: list[str] = []
+
+    def get(reference: str, *, profile: str | None = None) -> Document:
+        calls.append(reference)
+        barrier.wait()
+        if reference == "missing":
+            raise DocumentNotFoundError("missing document")
+        return Document(uri=reference, collection="notes", path=reference, content="content")
+
+    monkeypatch.setattr(service, "get", get)
+    results = service.multi_get(["first", "missing", "first"])
+    assert [result["uri"] for result in results] == ["first", "missing", "first"]
+    assert results[1]["error"] == "missing document"
+    assert sorted(calls) == ["first", "missing"]
 
 
 def test_status_reports_sources_search_and_external_services(tmp_path: Path) -> None:

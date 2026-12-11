@@ -43,6 +43,12 @@ def test_main_without_command_prints_help(capsys: pytest.CaptureFixture[str]) ->
     assert "usage: minime" in capsys.readouterr().out
 
 
+def test_search_requires_an_explicit_collection() -> None:
+    with pytest.raises(SystemExit) as exc:
+        cli.main(["search", "plan"])
+    assert exc.value.code == 2
+
+
 def test_init_with_default_root_creates_minime_in_home(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:

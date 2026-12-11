@@ -213,7 +213,9 @@ def _add_service_commands(
     search.add_argument(
         "--mode", choices=["keyword", "semantic", "hybrid"], default="hybrid", help="search mode"
     )
-    search.add_argument("--collection", choices=["mirror", "notes", "skills"], help="collection")
+    search.add_argument(
+        "--collection", required=True, choices=["documents", "notes", "skills"], help="collection"
+    )
     search.add_argument("-n", "--limit", type=int, default=10, help="maximum results")
     search.set_defaults(handler=_run_search)
 
@@ -664,7 +666,10 @@ def _run_search(args: argparse.Namespace) -> int:
         service = Minime(layout, jobs=JobRunner(inline=True), search_backend=search)
         mode: SearchMode = args.mode
         results = service.search(
-            args.query, mode=mode, collection=args.collection, limit=args.limit
+            args.query,
+            mode=mode,
+            collection="mirror" if args.collection == "documents" else args.collection,
+            limit=args.limit,
         )
     finally:
         search.stop()

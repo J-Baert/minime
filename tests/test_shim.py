@@ -18,6 +18,8 @@ def test_build_endpoint_targets_loopback_profile_path() -> None:
 
 def test_proxy_forwards_tool_list_and_calls(tmp_path: Path) -> None:
     service = build_service(tmp_path)
+    (service.layout.notes / "plan.md").write_text("# Plan\nProject plan", encoding="utf-8")
+    service.reindex_now()
 
     async def scenario() -> tuple[list[str], Any]:
         async with (
@@ -25,7 +27,7 @@ def test_proxy_forwards_tool_list_and_calls(tmp_path: Path) -> None:
             Client(build_proxy_server(upstream)) as client,
         ):
             names = [tool.name for tool in (await client.list_tools()).tools]
-            result = await client.call_tool("search", {"query": "plan"})
+            result = await client.call_tool("search", {"query": "plan", "collection": "notes"})
             return names, result
 
     names, result = anyio.run(scenario)

@@ -1147,6 +1147,7 @@ dependencies = [
     { name = "numpy", version = "2.5.5", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.12'" },
     { name = "olefile" },
     { name = "pydantic" },
+    { name = "pypdfium2" },
     { name = "pyyaml" },
     { name = "watchdog" },
 ]
@@ -1169,6 +1170,7 @@ requires-dist = [
     { name = "numpy", specifier = ">=2,<3" },
     { name = "olefile" },
     { name = "pydantic", specifier = ">=2" },
+    { name = "pypdfium2", specifier = ">=5,<6" },
     { name = "pyyaml" },
     { name = "watchdog", specifier = ">=7,<8" },
 ]

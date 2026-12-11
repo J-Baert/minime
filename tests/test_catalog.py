@@ -133,10 +133,10 @@ def test_find_similar_notes_leaves_out_the_note_itself(tmp_path: Path) -> None:
     search = FakeSearch(hits)
     service = build_service(tmp_path, search=search)
     service.add_note("Plan", "Migration plan", reason="t", profile="claude")
+    service.add_note("Plan 2", "Migration plan revision", reason="t", profile="claude")
 
     result = service.find_similar_notes("plan")
 
     assert result["mode"] == "semantic"
     assert [hit["uri"] for hit in result["similar"]] == ["qmd://notes/plan-2.md"]
-    assert search.bodies[0]["collections"] == ["notes"]
-    assert search.bodies[0]["searches"][0]["query"] == "Plan Migration plan"
+    assert search.bodies == []

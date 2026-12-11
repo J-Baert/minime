@@ -29,6 +29,7 @@ from minime.config import Config, Source
 from minime.docindex.chunking import split_spans
 from minime.docindex.embedder import Embedder
 from minime.docindex.live import LiveReader
+from minime.docindex.pdf_snippets import locate_chunks
 from minime.docindex.store import DocIndex, DocRecord, build_name_terms
 from minime.errors import DocumentNotFoundError, SourceError
 from minime.external_log import log_external_call
@@ -429,6 +430,13 @@ def _index_conversion(
         converted_at: When the conversion started.
     """
     spans = split_spans(conversion.body) if conversion.status == "ok" else ()
+    pdf_locations = (
+        locate_chunks(source_file.abs_path, conversion.body, spans)
+        if source_file.rel_path.suffix.lower() == ".pdf"
+        and spans
+        and not conversion.external_services
+        else None
+    )
     vectors = None
     embed_model = ""
     if context.embedder is not None and spans:
@@ -455,6 +463,7 @@ def _index_conversion(
         text=conversion.body,
         spans=spans,
         vectors=vectors,
+        pdf_locations=pdf_locations,
     )
 
 

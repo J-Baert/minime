@@ -1,5 +1,13 @@
 # minime — v1 plan
 
+**Update, 10 Dec 2026:** Notes now use the same local keyword and vector search
+implementation as source documents, with a separate contentless notes index.
+The legacy qmd notes collection is removed during startup; note files and their
+`qmd://notes/` references remain in place. Skill search also uses the local search
+implementation and preserves profile filtering and supporting Markdown files.
+The normal startup and store sync jobs build and refresh both local indexes. qmd
+continues maintaining its skills index for compatibility and model management.
+
 > Your personal knowledge layer: a local MCP server that serves **skills** and **knowledge** to AI agents. Agents can also maintain it.
 
 Status: draft, 27 Nov 2026; updated after the phase 0 spike (`docs/spikes/phase-0.md`), phases 1–8 (28 Nov 2026) and phase 9 (30 Nov 2026: no copies of source documents). Version 0.1.0. Background: `../2026-11-27_session-notes.md`.

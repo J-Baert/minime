@@ -2,7 +2,7 @@
 
 minime reuses the GGUF model qmd already downloaded (``search.embed_model`` in
 ``config.yaml``, cached in ``~/.cache/qmd/models``) and runs it through llama.cpp,
-so notes (in qmd) and documents (here) are embedded by the same model and nothing
+so notes and documents are embedded by the same model and nothing
 new is downloaded. The model is loaded on first use and kept; it never reaches
 the network.
 """

@@ -153,9 +153,41 @@ def test_search_hides_skills_outside_profile(tmp_path: Path) -> None:
     _create(service, "finance")
     _create(service, "writing-style", tags=("writing",))
 
-    uris = [h.uri for h in service.search("x", profile="copilot").hits]
+    uris = [
+        h.uri
+        for h in service.search(
+            "template", mode="keyword", collection="skills", profile="copilot"
+        ).hits
+    ]
 
-    assert uris == ["qmd://skills/writing-style/SKILL.md", "qmd://notes/plan.md"]
+    assert uris == ["qmd://skills/writing-style/templates/t.md"]
+    assert search.bodies == []
+
+
+def test_skill_search_filters_before_limit_and_tracks_supporting_file_changes(
+    tmp_path: Path,
+) -> None:
+    service = _service(tmp_path)
+    _create(service, "finance")
+    _create(service, "secret")
+    _create(service, "writing-style", tags=("writing",))
+
+    hits = service.search(
+        "template", mode="keyword", collection="skills", profile="copilot", limit=1
+    ).hits
+    assert [hit.uri for hit in hits] == ["qmd://skills/writing-style/templates/t.md"]
+
+    service.skills.update(
+        "writing-style",
+        files={"templates/t.md": "new blueberry reference"},
+        reason="test",
+        profile="claude",
+    )
+    assert service.search("blueberry", mode="keyword", collection="skills", profile="copilot").hits
+    service.skills.delete("writing-style", reason="test", profile="claude")
+    assert not service.search(
+        "blueberry", mode="keyword", collection="skills", profile="copilot"
+    ).hits
 
 
 def test_create_skill_reports_when_creator_cannot_see_it(tmp_path: Path) -> None:

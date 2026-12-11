@@ -42,6 +42,8 @@ class SearchHit:
     title: str
     score: float
     snippet: str
+    relevance_bucket: int = 0
+    modified_at: str | None = None
 
 
 @dataclass(frozen=True, slots=True)

@@ -47,7 +47,7 @@ INDEX_CONFIG_FILENAME = "index.yml"
 QMD_CONFIG_DIRNAME = "qmd-config"
 EMBEDDED_MODEL_FILENAME = "embedded-model.txt"
 COLLECTION_MASK = "**/*.md"
-LEGACY_COLLECTIONS = ("mirror",)
+LEGACY_COLLECTIONS = ("mirror", "notes")
 """Collections earlier versions kept in qmd; removed on the next reindex."""
 CLOSED_HF_ENDPOINT = "http://127.0.0.1:9"
 """Port 9 (discard) is closed on macOS: a stray model download fails at once, locally."""
@@ -232,12 +232,11 @@ class QmdCli:
         return True
 
     def ensure_collections(self) -> tuple[str, ...]:
-        """Register the ``notes`` and ``skills`` collections where missing.
+        """Register the ``skills`` collection where missing.
 
         A collection that points at the wrong folder (e.g. after the data folder
-        moved) is removed and added again. The ``mirror`` collection of earlier
-        versions is removed, and ``qmd cleanup`` then drops the text qmd kept of it
-        and vacuums the database, so no copy is left in free pages.
+        moved) is removed and added again. Legacy ``mirror`` and ``notes``
+        collections are removed and qmd cleanup clears their indexed copies.
 
         Returns:
             Names of the collections that were (re)added.
@@ -247,12 +246,12 @@ class QmdCli:
         existing = config.collections if config else {}
         legacy = [name for name in LEGACY_COLLECTIONS if name in existing]
         for name in legacy:
-            logger.info("Removing qmd collection %s; documents are indexed by minime now", name)
+            logger.info("Removing qmd collection %s; it is indexed by minime now", name)
             self.run("collection", "remove", name)
         if legacy:
             self.run("cleanup")
         added = []
-        for name, folder in self._layout.collections.items():
+        for name, folder in {"skills": self._layout.skills}.items():
             current = existing.get(name)
             if current is not None and current.resolve() == folder.resolve():
                 continue

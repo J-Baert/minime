@@ -24,6 +24,7 @@ from pathlib import Path
 import numpy as np
 
 from minime.docindex.chunking import Span
+from minime.docindex.pdf_snippets import PdfLocation
 from minime.ingest.vocabulary import ConversionStatus
 from minime.paths import open_database_inside
 
@@ -56,6 +57,13 @@ CREATE TABLE IF NOT EXISTS chunks (
     vector BLOB
 );
 CREATE INDEX IF NOT EXISTS chunks_doc ON chunks (doc_id);
+CREATE TABLE IF NOT EXISTS pdf_locations (
+    chunk_id INTEGER PRIMARY KEY REFERENCES chunks(id) ON DELETE CASCADE,
+    page INTEGER NOT NULL,
+    start INTEGER NOT NULL,
+    "end" INTEGER NOT NULL,
+    page_hash TEXT NOT NULL
+);
 CREATE VIRTUAL TABLE IF NOT EXISTS chunk_fts USING fts5 (
     name, body, content = '', contentless_delete = 1,
     tokenize = 'porter unicode61 remove_diacritics 2'
@@ -349,6 +357,7 @@ class DocIndex:
         text: str,
         spans: Sequence[Span],
         vectors: Sequence[np.ndarray] | None = None,
+        pdf_locations: Sequence[PdfLocation | None] | None = None,
     ) -> None:
         """Index one document, replacing what was there. The text itself is not stored.
 
@@ -358,6 +367,7 @@ class DocIndex:
             text: The conversion, used only to fill the keyword index; not stored.
             spans: The chunks; one empty name-only chunk is indexed when there are none.
             vectors: One unit vector per span, or ``None`` when not embedded yet.
+            pdf_locations: Verified PDF page locations, or None when not available.
 
         Raises:
             ValueError: If ``vectors`` and ``spans`` differ in length.
@@ -365,6 +375,8 @@ class DocIndex:
         if vectors is not None and len(vectors) != len(spans):
             message = f"Got {len(vectors)} vectors for {len(spans)} chunks of {record.rel_path!r}."
             raise ValueError(message)
+        if pdf_locations is not None and len(pdf_locations) != len(spans):
+            raise ValueError("PDF locations must match the indexed spans.")
         chunks = list(spans) or [Span(start=0, end=0)]
         with self._lock, self._transaction():
             self._delete(record.source, record.rel_path)
@@ -385,6 +397,35 @@ class DocIndex:
                     "INSERT INTO chunk_fts (rowid, name, body) VALUES (?, ?, ?)",
                     (chunk.lastrowid, name, text[span.start : span.end]),
                 )
+                location = pdf_locations[seq] if pdf_locations and spans else None
+                if location is not None:
+                    self._db.execute(
+                        'INSERT INTO pdf_locations (chunk_id, page, start, "end", page_hash)'
+                        " VALUES (?, ?, ?, ?, ?)",
+                        (
+                            chunk.lastrowid,
+                            location.page,
+                            location.start,
+                            location.end,
+                            location.page_hash,
+                        ),
+                    )
+
+    def pdf_location(self, chunk_id: int) -> PdfLocation | None:
+        """Look up an optional verified PDF location for a chunk.
+
+        Args:
+            chunk_id: Indexed chunk identifier.
+
+        Returns:
+            The page location, or None when unavailable.
+        """
+        with self._lock:
+            row = self._db.execute(
+                'SELECT page, start, "end", page_hash FROM pdf_locations WHERE chunk_id = ?',
+                (chunk_id,),
+            ).fetchone()
+        return PdfLocation(*row) if row is not None else None
 
     def set_vectors(
         self, source: str, rel_path: str, *, model: str, vectors: Sequence[np.ndarray]

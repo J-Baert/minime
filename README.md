@@ -16,6 +16,11 @@
 - **Only programs on your Mac can reach it.** The server listens on `127.0.0.1`, never on the network. The search engine has no port at all: only minime talks to it.
 - **Only you can read the data folder.** minime keeps `~/minime` readable by your user only.
 
+PDF snippets use page locations and hashes in the index to read just the matching page
+with PDFium. The index stores no snippet text. After updating, the next rescan converts
+existing PDFs once to add these locations; until then, and when a location cannot be
+verified, minime uses the regular converter.
+
 What your AI client (e.g. Claude) does with what it reads through minime is up to that client.
 
 ---
@@ -192,7 +197,7 @@ Edits you make yourself to notes or skills, in Finder or an editor, are recorded
 | `minime source add DIR [--name N]` / `list` / `remove N` | Manage the folders minime indexes (read-only). |
 | `minime ingest [--source N] [--force]` | Index the sources now. `serve` does this by itself. |
 | `minime check [--source N] [--prune-offline]` | Remove index entries whose original was deleted, moved or can't be read. A source whose whole folder is missing is only reported; see below. |
-| `minime search "query" [--mode keyword\|semantic\|hybrid]` | Search from the terminal. |
+| `minime search "query" --collection documents\|notes\|skills [--mode keyword\|semantic\|hybrid]` | Search one collection from the terminal. Source document URIs retain `qmd://mirror/` for compatibility. |
 | `minime history` / `minime revert ID` | List and undo changes to notes and skills. |
 
 Every command takes `--root DIR` if your data folder isn't `~/minime`, and `-v` for detailed logging.
@@ -236,7 +241,7 @@ Supported files: `.pdf .docx .pptx .xlsx .xls .msg .eml .epub .ipynb .txt .md .j
 │   ├── skills/    skills and routines (SKILL.md folders)
 │   ├── agents/    subagent definitions (<name>.md, Claude Code format)
 │   └── sources/   a log of source changes made through minime (for undo)
-└── state/         search indexes (docindex.sqlite: your documents, no text; .qmd/: notes and skills), logs, external-calls.log
+└── state/         search indexes (docindex.sqlite: documents; notesindex.sqlite: notes; skillsindex.sqlite: skills; .qmd/: qmd compatibility), logs, external-calls.log
 ```
 
 You can read and edit notes and skills directly. minime records your edits as your own changes.

@@ -46,11 +46,38 @@ def test_server_lists_phase_two_tools(tmp_path: Path) -> None:
 
 
 def test_search_tool_returns_structured_hits(tmp_path: Path) -> None:
-    result = _run(build_service(tmp_path), "search", {"query": "plan", "limit": 2})
+    service = build_service(tmp_path)
+    (service.layout.notes / "plan.md").write_text("# Plan\nProject plan", encoding="utf-8")
+    service.reindex_now()
+    result = _run(
+        service, "search", {"query": "plan", "collection": "notes", "limit": 2}
+    )
 
     assert result.is_error is False
     assert result.structured_content["mode"] == "hybrid"
     assert result.structured_content["results"][0]["uri"] == "qmd://notes/plan.md"
+
+
+def test_search_requires_collection_and_accepts_documents(tmp_path: Path) -> None:
+    service = build_service(tmp_path)
+    folder = tmp_path / "docs"
+    folder.mkdir()
+    (folder / "plan.txt").write_text("migration plan", encoding="utf-8")
+    service.add_source(str(folder))
+
+    missing = _run(service, "search", {"query": "migration"})
+    legacy = _run(service, "search", {"query": "migration", "collection": "mirror"})
+    result = _run(
+        service, "search", {"query": "migration", "collection": "documents", "mode": "keyword"}
+    )
+
+    assert missing.is_error
+    assert legacy.is_error
+    assert result.is_error is False
+    hit = result.structured_content["results"][0]
+    assert hit["collection"] == "documents"
+    assert hit["uri"] == "qmd://mirror/docs/plan.txt.md"
+    assert _run(service, "get", {"uri": hit["uri"]}).is_error is False
 
 
 def test_tool_error_reaches_agent_with_minime_message(tmp_path: Path) -> None:

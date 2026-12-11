@@ -13,6 +13,8 @@ from __future__ import annotations
 import re
 import threading
 from collections.abc import Callable, Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
+from functools import partial
 from pathlib import Path, PurePosixPath
 
 import numpy as np
@@ -20,6 +22,7 @@ import yaml
 
 from minime.docindex.embedder import Embedder
 from minime.docindex.live import Availability, LiveReader, probe
+from minime.docindex.pdf_snippets import read_location
 from minime.docindex.store import ChunkRef, DocIndex, DocRecord, VectorTable
 from minime.errors import DocumentNotFoundError, InvalidReferenceError
 from minime.ingest.convert import Conversion
@@ -29,6 +32,7 @@ COLLECTION = "mirror"
 DOC_SUFFIX = ".md"
 RRF_K = 60
 _CANDIDATES_PER_HIT = 8
+_SNIPPET_WORKERS = 4
 _SNIPPET_CHARS = 320
 _WORD_RE = re.compile(r"\w+", re.UNICODE)
 
@@ -92,26 +96,82 @@ class DocSearch:
         self._vectors_model = ""
         self._lock = threading.Lock()
 
-    def search(self, query: str, *, mode: SearchMode, limit: int) -> tuple[SearchHit, ...]:
+    def search(
+        self,
+        query: str,
+        *,
+        mode: SearchMode,
+        limit: int,
+        candidates: dict[str, ChunkRef] | None = None,
+    ) -> tuple[SearchHit, ...]:
         """Find the documents that best match a query.
 
         Args:
             query: What to look for.
             mode: ``keyword``, ``semantic`` or ``hybrid``.
             limit: Maximum number of documents.
+            candidates: When provided, collect matching chunks and defer snippet conversion.
 
         Returns:
             The hits, best first, one per document.
         """
-        candidates = limit * _CANDIDATES_PER_HIT
+        candidate_limit = limit * _CANDIDATES_PER_HIT
         rankings = []
         if mode in ("keyword", "hybrid"):
-            rankings.append(best_per_document(self._index.search_keyword(query, limit=candidates)))
+            rankings.append(
+                best_per_document(self._index.search_keyword(query, limit=candidate_limit))
+            )
         if mode in ("semantic", "hybrid"):
-            rankings.append(best_per_document(self._search_vectors(query, limit=candidates)))
+            rankings.append(best_per_document(self._search_vectors(query, limit=candidate_limit)))
         ranked = rankings[0] if len(rankings) == 1 else fuse_rankings(rankings)
         folders = self._source_folders()
-        return tuple(self._build_hit(ref, query, folders=folders) for ref in ranked[:limit])
+        selected = ranked[:limit]
+        if candidates is not None:
+            candidates.update((build_doc_uri(ref.source, ref.rel_path), ref) for ref in selected)
+            return tuple(
+                SearchHit(
+                    uri=uri,
+                    collection=COLLECTION,
+                    path=uri.removeprefix("qmd://mirror/"),
+                    title=PurePosixPath(ref.rel_path).name,
+                    score=round(ref.score, 4),
+                    snippet="",
+                )
+                for ref in selected
+                for uri in (build_doc_uri(ref.source, ref.rel_path),)
+            )
+        if not selected:
+            return ()
+        with ThreadPoolExecutor(max_workers=min(_SNIPPET_WORKERS, len(selected))) as executor:
+            return tuple(
+                executor.map(partial(self._build_hit, query=query, folders=folders), selected)
+            )
+
+    def add_snippets(
+        self, hits: Sequence[SearchHit], query: str, candidates: Mapping[str, ChunkRef]
+    ) -> tuple[SearchHit, ...]:
+        """Populate snippets only for final document hits.
+
+        Args:
+            hits: Final ranked results.
+            query: Search query for centering excerpts.
+            candidates: Original document chunks indexed by URI.
+
+        Returns:
+            Results in their original order with document snippets filled in.
+        """
+        from dataclasses import replace
+
+        folders = self._source_folders()
+
+        def populate(hit: SearchHit) -> SearchHit:
+            ref = candidates.get(hit.uri)
+            return replace(hit, snippet=self._snippet(ref, query, folders=folders)) if ref else hit
+
+        if not hits:
+            return ()
+        with ThreadPoolExecutor(max_workers=min(_SNIPPET_WORKERS, len(hits))) as executor:
+            return tuple(executor.map(populate, hits))
 
     def _search_vectors(self, query: str, *, limit: int) -> tuple[ChunkRef, ...]:
         """Find the chunks closest in meaning to the query.
@@ -195,6 +255,11 @@ class DocSearch:
         withheld = self._withhold_snippet(ref, record, path=path, folder=folder)
         if withheld is not None:
             return withheld
+        quick = self._pdf_snippet(path, record, ref, query)
+        if quick is None:
+            quick = self._text_snippet(path, record, ref, query)
+        if quick is not None:
+            return quick
         try:
             live = self._reader.read(path, rel_path=ref.rel_path)
         except DocumentNotFoundError:
@@ -202,6 +267,71 @@ class DocSearch:
         if record is None or (live.size, live.mtime_ns) != (record.size, record.mtime_ns):
             return "[original changed since indexing; reindex pending]"
         return build_snippet(live.conversion.body[ref.start : ref.end], query)
+
+    def _pdf_snippet(
+        self, path: Path, record: DocRecord | None, ref: ChunkRef, query: str
+    ) -> str | None:
+        """Use a verified PDF page location when available.
+
+        Args:
+            path: Original PDF path.
+            record: Indexed document metadata.
+            ref: Matching indexed chunk.
+            query: Query used to center the snippet.
+
+        Returns:
+            A snippet or error message, or None to use the normal converter.
+        """
+        if record is None or path.suffix.lower() != ".pdf":
+            return None
+        location = self._index.pdf_location(ref.chunk_id)
+        if location is None:
+            return None
+        try:
+            before = path.stat()
+            if (before.st_size, before.st_mtime_ns) != (record.size, record.mtime_ns):
+                return "[original changed since indexing; reindex pending]"
+            page_text = read_location(path, location)
+            after = path.stat()
+            if (before.st_size, before.st_mtime_ns) != (after.st_size, after.st_mtime_ns):
+                return "[original changed since indexing; reindex pending]"
+            return build_snippet(page_text, query) if page_text is not None else None
+        except OSError:
+            return "[original not reachable]"
+
+    @staticmethod
+    def _text_snippet(
+        path: Path, record: DocRecord | None, ref: ChunkRef, query: str
+    ) -> str | None:
+        """Extract ASCII text directly when it matches the indexed version.
+
+        Args:
+            path: Original document path.
+            record: Indexed file metadata.
+            ref: Matching indexed chunk.
+            query: Search query.
+
+        Returns:
+            A snippet or availability message, or None to use the normal converter.
+        """
+        if record is None or path.suffix.lower() not in (".md", ".txt"):
+            return None
+        try:
+            before = path.stat()
+            data = path.read_bytes()
+            after = path.stat()
+            if (before.st_size, before.st_mtime_ns) != (record.size, record.mtime_ns) or (
+                before.st_size,
+                before.st_mtime_ns,
+            ) != (after.st_size, after.st_mtime_ns):
+                return "[original changed since indexing; reindex pending]"
+            if data.isascii() and b"\x00" not in data:
+                body = "\n".join(line.rstrip() for line in re.split(r"\r?\n", data.decode("ascii")))
+                body = re.sub(r"\n{3,}", "\n\n", body)
+                return build_snippet(body[ref.start : ref.end], query)
+        except OSError:
+            return "[original not reachable]"
+        return None
 
     @staticmethod
     def _withhold_snippet(

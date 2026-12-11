@@ -10,7 +10,8 @@ from __future__ import annotations
 import logging
 import threading
 from collections.abc import Callable, Collection, Mapping, Sequence
-from dataclasses import asdict
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import asdict, replace
 from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath
 from typing import Any
@@ -21,8 +22,9 @@ from minime.config import Config, load_config
 from minime.docindex.check import CheckReport, check_documents, summarise_check
 from minime.docindex.embedder import Embedder, LlamaEmbedder
 from minime.docindex.live import LiveReader, probe
+from minime.docindex.note_index import sync_notes
 from minime.docindex.query import DocSearch, render_source_document, split_doc_path
-from minime.docindex.store import DocIndex
+from minime.docindex.store import ChunkRef, DocIndex
 from minime.errors import ConfigError, DocumentNotFoundError, MinimeError, QmdError
 from minime.gitstore import Change, GitStore
 from minime.ingest.convert import Converter
@@ -42,7 +44,7 @@ from minime.models import (
     find_model_cache_dir,
 )
 from minime.note_book import NoteBook
-from minime.paths import DataLayout, build_layout
+from minime.paths import DataLayout, build_layout, resolve_inside
 from minime.qmd import QmdCli, read_index_config
 from minime.search import (
     Document,
@@ -51,7 +53,6 @@ from minime.search import (
     SearchMode,
     SearchResults,
     build_query_body,
-    parse_hits,
     parse_reference,
     read_document,
 )
@@ -110,6 +111,8 @@ class Minime:
         self._embedder: Embedder | None = None
         self._config_lock = threading.Lock()
         self.index = DocIndex(layout.doc_index_file, root=layout.state)
+        self.note_index = DocIndex(layout.state / "notesindex.sqlite", root=layout.state)
+        self.skill_index = DocIndex(layout.state / "skillsindex.sqlite", root=layout.state)
         self.reader = LiveReader(
             layout,
             build_converter=lambda: Converter(self.load_config().external_services),
@@ -119,6 +122,18 @@ class Minime:
             self.index,
             reader=self.reader,
             source_folders=self.source_folders,
+            embedder=self.embedder,
+        )
+        self.note_documents = DocSearch(
+            self.note_index,
+            reader=self.reader,
+            source_folders=lambda: {"notes": self.layout.notes},
+            embedder=self.embedder,
+        )
+        self.skill_documents = DocSearch(
+            self.skill_index,
+            reader=self.reader,
+            source_folders=lambda: {"skills": self.layout.skills},
             embedder=self.embedder,
         )
         self.store = GitStore(layout)
@@ -176,9 +191,8 @@ class Minime:
     ) -> SearchResults:
         """Search the source documents, the notes and the skills.
 
-        Source documents (collection ``mirror``) are searched in minime's own index;
-        notes and skills in qmd. Without a collection both run and their rankings
-        are fused.
+        Documents, notes and skills use minime's local indexes. Without a collection
+        their rankings are fused.
 
         Args:
             query: What to look for, in any language.
@@ -201,12 +215,36 @@ class Minime:
                 raise QmdError("Semantic search needs the models; run `minime setup-models`.")
             effective, note = "keyword", "models missing; ran keyword search instead"
         rankings = []
-        if collection in (None, "mirror"):
-            rankings.append(self.documents.search(query, mode=effective, limit=limit))
+        candidates: dict[str, ChunkRef] = {}
+        if collection is None:
+            with ThreadPoolExecutor(max_workers=2) as executor:
+                document_search = executor.submit(
+                    self.documents.search, query, mode=effective, limit=limit, candidates=candidates
+                )
+                store_search = executor.submit(
+                    self._search_store,
+                    query,
+                    mode=effective,
+                    collection=None,
+                    limit=limit,
+                    profile=profile,
+                )
+                rankings = [document_search.result(), store_search.result()]
+        elif collection == "mirror":
+            rankings = [
+                self.documents.search(query, mode=effective, limit=limit, candidates=candidates)
+            ]
+        elif collection == "notes":
+            rankings = [self._search_notes(query, mode=effective, limit=limit)]
+        elif collection == "skills":
+            rankings = [self._search_skills(query, mode=effective, limit=limit, profile=profile)]
+        else:
+            rankings = [
+                self._search_store(
+                    query, mode=effective, collection=collection, limit=limit, profile=profile
+                )
+            ]
         if collection != "mirror":
-            rankings.append(
-                self._search_store(query, mode=effective, collection=collection, limit=limit)
-            )
             rankings[-1] = tuple(
                 hit
                 for hit in rankings[-1]
@@ -214,7 +252,45 @@ class Minime:
                 or self.skills.is_visible_path(hit.path, profile=profile)
             )
         hits = rankings[0] if len(rankings) == 1 else fuse_hits(rankings)
-        return SearchResults(hits=hits[:limit], mode=effective, note=note)
+        ranked = [
+            replace(hit, relevance_bucket=rank // 5 + 1, modified_at=self._hit_modified_at(hit))
+            for rank, hit in enumerate(hits)
+        ]
+        ranked.sort(
+            key=lambda hit: (
+                hit.relevance_bucket,
+                hit.modified_at is None,
+                -(datetime.fromisoformat(hit.modified_at).timestamp() if hit.modified_at else 0),
+            )
+        )
+        return SearchResults(
+            hits=self.documents.add_snippets(ranked[:limit], query, candidates),
+            mode=effective,
+            note=note,
+        )
+
+    def _hit_modified_at(self, hit: SearchHit) -> str | None:
+        """Return the file modification time, or None when it is unavailable.
+
+        Args:
+            hit: The search result whose original is checked.
+
+        Returns:
+            The modification time in UTC, or None when unavailable.
+        """
+        try:
+            if hit.collection == "mirror":
+                source, relative = split_doc_path(PurePosixPath(hit.path))
+                folder = self.source_folders().get(source)
+                if folder is None:
+                    return None
+                target = resolve_inside(folder / relative, root=folder)
+            else:
+                folder = self.layout.collections[hit.collection]
+                target = resolve_inside(folder / hit.path, root=folder)
+            return datetime.fromtimestamp(target.stat().st_mtime, UTC).isoformat()
+        except (OSError, ValueError, KeyError):
+            return None
 
     def _semantic_ready(self, collection: str | None) -> bool:
         """Return whether every engine a search would use has its models.
@@ -223,36 +299,93 @@ class Minime:
             collection: The collection searched; ``None`` for all.
 
         Returns:
-            Documents need the embedding model; notes and skills need qmd's models.
+            All collections use the local embedding model.
         """
-        documents = collection != "mirror" or self.embedder() is not None
-        store = collection == "mirror" or are_models_ready(self.model_statuses())
-        if collection is None:
-            documents = self.embedder() is not None
-        return documents and store
+        return self.embedder() is not None
+
+    def _search_skills(
+        self, query: str, *, mode: SearchMode, limit: int, profile: str | None
+    ) -> tuple[SearchHit, ...]:
+        """Search visible skill files through the local document search engine.
+
+        Args:
+            query: Search query.
+            mode: Search mode.
+            limit: Maximum results.
+            profile: Profile controlling skill visibility.
+
+        Returns:
+            Ranked visible skill results with their original URIs.
+        """
+        candidates: dict[str, ChunkRef] = {}
+        count = max(limit, len(self.skill_index.records("skills")))
+        hits = self.skill_documents.search(query, mode=mode, limit=count, candidates=candidates)
+        visible = [
+            hit
+            for hit in hits
+            if self.skills.is_visible_path(
+                hit.path.removeprefix("skills/").removesuffix(".md"), profile=profile
+            )
+        ][:limit]
+        hits = self.skill_documents.add_snippets(visible, query, candidates)
+        return tuple(
+            replace(
+                hit,
+                uri=f"qmd://skills/{hit.path.removeprefix('skills/').removesuffix('.md')}",
+                collection="skills",
+                path=hit.path.removeprefix("skills/").removesuffix(".md"),
+            )
+            for hit in hits
+        )
+
+    def _search_notes(self, query: str, *, mode: SearchMode, limit: int) -> tuple[SearchHit, ...]:
+        """Search notes with the document engine and retain their existing URIs.
+
+        Args:
+            query: Search query.
+            mode: Search mode.
+            limit: Maximum results.
+
+        Returns:
+            Ranked note results.
+        """
+        hits = self.note_documents.search(query, mode=mode, limit=limit)
+        return tuple(
+            replace(
+                hit,
+                uri=f"qmd://notes/{hit.path.removeprefix('notes/').removesuffix('.md')}",
+                collection="notes",
+                path=hit.path.removeprefix("notes/").removesuffix(".md"),
+            )
+            for hit in hits
+        )
 
     def _search_store(
-        self, query: str, *, mode: SearchMode, collection: str | None, limit: int
+        self,
+        query: str,
+        *,
+        mode: SearchMode,
+        collection: str | None,
+        limit: int,
+        profile: str | None = None,
     ) -> tuple[SearchHit, ...]:
-        """Search the notes and skills through qmd.
+        """Search local skills and notes.
 
         Args:
             query: What to look for.
             mode: The mode to run.
             collection: ``notes`` or ``skills``; both when ``None``.
             limit: Maximum number of results.
+            profile: Profile controlling skill visibility.
 
         Returns:
             The hits, best first.
 
-        Raises:
-            QmdError: If the search daemon is not available.
         """
-        if self._search_backend is None:
-            raise QmdError("Search is not available: start it with `minime serve`.")
-        collections = [collection] if collection else ["notes", "skills"]
-        body = build_query_body(query, mode=mode, collections=collections, limit=limit)
-        return parse_hits(self._search_backend.query(body))
+        skills = self._search_skills(query, mode=mode, limit=limit, profile=profile)
+        if collection is None:
+            return fuse_hits([self._search_notes(query, mode=mode, limit=limit), skills])
+        return skills
 
     def get(self, reference: str, *, profile: str | None = None) -> Document:
         """Read one document by ``qmd://`` URI or ``<collection>/<path>``.
@@ -331,13 +464,20 @@ class Minime:
         if len(references) > MAX_MULTI_GET:
             message = f"multi_get takes at most {MAX_MULTI_GET} references, got {len(references)}."
             raise ConfigError(message)
-        results: list[dict[str, Any]] = []
-        for reference in references:
+
+        def read(reference: str) -> dict[str, Any]:
             try:
-                results.append(asdict(self.get(reference, profile=profile)))
+                return asdict(self.get(reference, profile=profile))
             except MinimeError as exc:
-                results.append({"uri": reference, "error": str(exc)})
-        return results
+                return {"uri": reference, "error": str(exc)}
+
+        # Avoid converting the same requested URI concurrently, and bound resource use.
+        unique = tuple(dict.fromkeys(references))
+        if not unique:
+            return []
+        with ThreadPoolExecutor(max_workers=min(4, len(unique))) as executor:
+            results = dict(zip(unique, executor.map(read, unique), strict=True))
+        return [dict(results[reference]) for reference in references]
 
     def model_statuses(self) -> tuple[ModelStatus, ...]:
         """Check the search models configured in qmd's index.
@@ -642,7 +782,7 @@ class Minime:
         """
         target = self.notes.read(note)
         query = " ".join(f"{target.title} {target.body}".split())[:_SIMILAR_QUERY_CHARS]
-        mode: SearchMode = "semantic" if are_models_ready(self.model_statuses()) else "keyword"
+        mode: SearchMode = "semantic" if self.embedder() is not None else "keyword"
         results = self.search(query, mode=mode, collection="notes", limit=limit + 1)
         own_uri = f"qmd://notes/{target.id}.md"
         similar = [asdict(hit) for hit in results.hits if hit.uri != own_uri][:limit]
@@ -821,6 +961,8 @@ class Minime:
             embedded = embed_pending(
                 self.index, folders=self.source_folders(), reader=self.reader, embedder=embedder
             )
+        sync_notes(self.note_index, self.layout.notes, self.reader, embedder)
+        sync_notes(self.skill_index, self.layout.skills, self.reader, embedder, source="skills")
         documents = f"documents: {embedded} embedded" if embedded else "documents: up to date"
         if self._qmd is None:
             return f"{documents}; index: skipped (no qmd)"

@@ -153,6 +153,8 @@ class Converter:
         fingerprint = f"{CONVERTER_ID}|index-v{INDEX_FORMAT_VERSION}|services={services}"
         if rel_path.suffix.lower() in MAIL_EXTENSIONS:
             fingerprint += f"|mail-v{MAIL_CONVERTER_VERSION}"
+        if rel_path.suffix.lower() == ".pdf":
+            fingerprint += "|pdf-page-locations-v1"
         return fingerprint
 
     def convert(self, path: Path, *, rel_path: PurePosixPath, size: int) -> Conversion:

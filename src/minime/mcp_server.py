@@ -13,7 +13,7 @@ import logging
 from collections.abc import AsyncIterator, Callable, Sequence
 from dataclasses import asdict
 from importlib.metadata import version
-from typing import Any, TypeVar
+from typing import Any, Literal, TypeVar
 
 from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
@@ -35,9 +35,17 @@ _ToolFn = TypeVar("_ToolFn", bound=Callable[..., Any])
 INSTRUCTIONS = """\
 minime is the user's personal knowledge layer, running on their own machine.
 
-- search: find knowledge in the user's source documents (collection 'mirror'), their \
-notes ('notes') and skills ('skills'). Use mode 'hybrid' by default, 'keyword' for exact \
-names or codes. Then call get with a result's uri to read the whole document. minime keeps \
+- search: find knowledge in the user's source documents (collection 'documents'), their \
+notes ('notes') and skills ('skills'). Form a short query using the distinctive subject and \
+concept from the user's question, omitting question words; do not invent extra terms. \
+Choose a collection for every search: 'documents' for originals, 'notes' for notes, or \
+'skills' for skills. Search another collection separately if needed. Document result URIs \
+still begin qmd://mirror/; pass them unchanged to get. Use mode 'hybrid' by default, \
+'keyword' for exact codes or file names. Results are grouped by search relevance in buckets \
+of five, then sorted by \
+file modification time, newest first, within each bucket. Lower bucket numbers mean greater \
+relevance. A modification time is not necessarily the date of the information. \
+Then call get with a result's uri to read the whole document. minime keeps \
 no copy of source documents: get reads the original live, so it fails when the original \
 is gone, and a cloud-only OneDrive/iCloud file is downloaded first.
 - Sources: when the user asks to index a folder, call add_source with its path. minime \
@@ -140,28 +148,41 @@ def _register_knowledge_tools(server: MCPServer, service: Minime, *, profile: st
     @_tool(server)
     def search(
         query: str,
+        collection: Literal["documents", "notes", "skills"],
         mode: SearchMode = "hybrid",
-        collection: str | None = None,
         limit: int = 10,
     ) -> dict[str, Any]:
         """Search the user's documents, notes and skills.
 
         Args:
-            query: What to look for, in any language.
+            query: Distinctive subject and concept in a few words, in any language.
             mode: 'hybrid' (default), 'keyword' (exact terms) or 'semantic' (meaning).
-            collection: Optional: 'mirror' (documents), 'notes' or 'skills'.
+            collection: Required: 'documents', 'notes' or 'skills'.
             limit: Maximum number of results (1-50).
 
         Returns:
-            Results with uri, title, score and snippet; pass a uri to get.
+            Results with uri, title, score, snippet, relevance_bucket and modified_at.
+            Buckets follow search relevance in groups of five; results within each bucket
+            are sorted by file modification time, newest first. Missing dates come last.
+            Pass a uri to get. The result count is limited by limit (maximum 50).
         """
         results = service.search(
-            query, mode=mode, collection=collection, limit=limit, profile=profile
+            query,
+            mode=mode,
+            collection="mirror" if collection == "documents" else collection,
+            limit=limit,
+            profile=profile,
         )
         return {
             "mode": results.mode,
             "note": results.note,
-            "results": [asdict(hit) for hit in results.hits],
+            "results": [
+                {
+                    **asdict(hit),
+                    "collection": "documents" if hit.collection == "mirror" else hit.collection,
+                }
+                for hit in results.hits
+            ],
         }
 
     @_tool(server)

@@ -29,7 +29,7 @@ def _layout(tmp_path: Path) -> DataLayout:
     return layout
 
 
-def test_ensure_collections_creates_local_index_with_notes_and_skills(
+def test_ensure_collections_creates_local_index_with_skills(
     tmp_path: Path, fake_qmd: FakeQmd
 ) -> None:
     layout = _layout(tmp_path)
@@ -38,11 +38,11 @@ def test_ensure_collections_creates_local_index_with_notes_and_skills(
     added = cli.ensure_collections()
     again = cli.ensure_collections()
 
-    assert added == ("notes", "skills")
+    assert added == ("skills",)
     assert again == ()
     config = read_index_config(layout)
     assert config is not None
-    assert config.collections == dict(layout.collections.items())
+    assert config.collections == {"skills": layout.skills}
 
 
 def test_legacy_mirror_collection_is_removed_and_qmd_cleaned_up(
@@ -61,7 +61,23 @@ def test_legacy_mirror_collection_is_removed_and_qmd_cleaned_up(
     assert commands.index(["cleanup"]) > commands.index(["collection", "remove", "mirror"])
     config = read_index_config(layout)
     assert config is not None
-    assert sorted(config.collections) == ["notes", "skills"]
+    assert sorted(config.collections) == ["skills"]
+
+
+def test_legacy_notes_collection_is_removed_without_deleting_note_files(
+    tmp_path: Path, fake_qmd: FakeQmd
+) -> None:
+    layout = _layout(tmp_path)
+    note = layout.notes / "plan.md"
+    note.write_text("# Plan\nKeep this note", encoding="utf-8")
+    cli = QmdCli(layout, executable=fake_qmd.executable)
+    cli.ensure_index()
+    cli.run("collection", "add", str(layout.notes), "--name", "notes", "--mask", "**/*.md")
+    cli.ensure_collections()
+    commands = [c["argv"] for c in fake_qmd.calls()]
+    assert ["collection", "remove", "notes"] in commands
+    assert commands.index(["cleanup"]) > commands.index(["collection", "remove", "notes"])
+    assert note.read_text(encoding="utf-8") == "# Plan\nKeep this note"
 
 
 def test_every_qmd_call_runs_in_state_with_matching_pwd_and_closed_hf_endpoint(
@@ -94,14 +110,14 @@ def test_collection_pointing_elsewhere_is_replaced(tmp_path: Path, fake_qmd: Fak
     layout = _layout(tmp_path)
     cli = QmdCli(layout, executable=fake_qmd.executable)
     cli.ensure_index()
-    cli.run("collection", "add", "/old/place", "--name", "notes", "--mask", "**/*.md")
+    cli.run("collection", "add", "/old/place", "--name", "skills", "--mask", "**/*.md")
 
     added = cli.ensure_collections()
 
-    assert "notes" in added
+    assert "skills" in added
     config = read_index_config(layout)
     assert config is not None
-    assert config.collections["notes"] == layout.notes
+    assert config.collections["skills"] == layout.skills
 
 
 def test_ensure_embed_model_sets_model_once_and_keeps_the_others(
@@ -161,7 +177,7 @@ def test_real_qmd_indexes_locally_and_finds_document_by_keyword(
     """Proves the index stays in state/: qmd's global config dir is redirected and stays empty."""
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "global-config"))
     layout = _layout(tmp_path)
-    (layout.notes / "Plan X.md").write_text(
+    (layout.skills / "Plan X.md").write_text(
         "---\ntitle: Plan X\n---\n\n# Plan X\n\nDe datamigratie start in maart.\n", encoding="utf-8"
     )
     cli = QmdCli(layout)
@@ -176,14 +192,14 @@ def test_real_qmd_indexes_locally_and_finds_document_by_keyword(
     finally:
         search.stop()
 
-    assert [r["file"] for r in payload["results"]] == ["notes/Plan X.md"]
+    assert [r["file"] for r in payload["results"]] == ["skills/Plan X.md"]
     assert (layout.state / ".qmd" / "index.yml").is_file()
     assert not (tmp_path / "global-config").exists()
 
 
 @pytest.mark.slow
 @requires_qmd
-def test_real_qmd_keeps_indexing_notes_after_embed_model_change(
+def test_real_qmd_keeps_indexing_skills_after_embed_model_change(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """qmd re-arms its trust gate when a local model URI changes; minime must stay trusted.
@@ -196,7 +212,7 @@ def test_real_qmd_keeps_indexing_notes_after_embed_model_change(
     cli = QmdCli(layout)
     cli.ensure_collections()
     cli.ensure_embed_model(_OTHER_MODEL)
-    (layout.notes / "a.md").write_text("# A\n\nverlof\n", encoding="utf-8")
+    (layout.skills / "a.md").write_text("# A\n\nverlof\n", encoding="utf-8")
 
     output = cli.run("update")
 

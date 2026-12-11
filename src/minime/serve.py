@@ -15,6 +15,7 @@ from pathlib import Path
 import uvicorn
 
 from minime.config import load_config
+from minime.docindex.embedder import Embedder
 from minime.errors import ConfigError
 from minime.jobs import JobRunner
 from minime.mcp_server import build_http_app
@@ -60,6 +61,11 @@ def run_serve(root: Path) -> None:
     search = QmdSearchProcess(qmd)
     search.start()
     service = Minime(layout, jobs=jobs, qmd=qmd, search_backend=search)
+    embedder = service.embedder()
+    if embedder is not None:
+        threading.Thread(
+            target=_warm_embedder, args=(embedder,), name="minime-model-warmup", daemon=True
+        ).start()
     stop = threading.Event()
     supervisor = threading.Thread(
         target=_supervise, args=(search, stop), name="minime-qmd-supervisor", daemon=True
@@ -96,6 +102,19 @@ def run_serve(root: Path) -> None:
         search.stop()
         logging.getLogger().removeHandler(log_handler)
         log_handler.close()
+
+
+def _warm_embedder(embedder: Embedder) -> None:
+    """Load the local query model in the background.
+
+    Args:
+        embedder: The configured document query embedder.
+    """
+    try:
+        embedder.embed_query("warmup")
+        logger.info("Document embedding model ready")
+    except Exception:
+        logger.exception("Document embedding model warmup failed; search will retry")
 
 
 def _supervise(search: QmdSearchProcess, stop: threading.Event) -> None:

@@ -5,6 +5,7 @@ from __future__ import annotations
 import dataclasses
 import shutil
 from pathlib import Path
+from threading import Barrier
 
 import pytest
 import yaml
@@ -84,9 +85,84 @@ def test_document_search_needs_no_qmd_and_gives_live_snippets(tmp_path: Path) ->
 
     results = service.search("migratie", mode="hybrid", collection="mirror")
 
-    assert results.hits[0].uri == "qmd://mirror/docs/plan.txt.md"
-    assert "migratie start in maart" in results.hits[0].snippet
-    assert results.hits[0].title == "plan.txt"
+    hit = next(hit for hit in results.hits if hit.uri == "qmd://mirror/docs/plan.txt.md")
+    assert "migratie start in maart" in hit.snippet
+    assert hit.title == "plan.txt"
+
+
+def test_search_builds_snippets_concurrently_in_rank_order(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    service, _ = _service_with_docs(tmp_path, {"a.txt": "migratie alpha", "b.txt": "migratie beta"})
+    expected = service.documents.search("migratie", mode="keyword", limit=10)
+    barrier = Barrier(2, timeout=5)
+    original = service.documents._snippet
+
+    def snippet(*args: object, **kwargs: object) -> str:
+        barrier.wait()
+        return original(*args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(service.documents, "_snippet", snippet)
+    hits = service.documents.search("migratie", mode="keyword", limit=10)
+
+    assert hits == expected
+    assert all("migratie" in hit.snippet for hit in hits)
+
+
+def test_search_converts_only_final_document_results(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    service, _ = _service_with_docs(tmp_path, {"a.txt": "migratie alpha", "b.txt": "migratie beta"})
+    seen: list[str] = []
+    original = service.documents._snippet
+
+    def snippet(ref: object, *args: object, **kwargs: object) -> str:
+        seen.append(ref.rel_path)  # type: ignore[attr-defined]
+        return original(ref, *args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(service.documents, "_snippet", snippet)
+    result = service.search("migratie", mode="keyword", collection="mirror", limit=1)
+    assert len(result.hits) == 1
+    assert len(seen) == 1
+    assert result.hits[0].uri.endswith(seen[0] + ".md")
+
+
+def test_search_only_builds_snippets_for_final_merged_results(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    service = build_service(tmp_path, search=FakeSearch())
+    folder = tmp_path / "docs"
+    folder.mkdir()
+    for name in ("a.txt", "b.txt", "c.txt"):
+        (folder / name).write_text("plan project", encoding="utf-8")
+    service.add_source(str(folder))
+    seen: list[str] = []
+    original = service.documents._snippet
+
+    def snippet(ref: object, *args: object, **kwargs: object) -> str:
+        seen.append(ref.rel_path)  # type: ignore[attr-defined]
+        return original(ref, *args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(service.documents, "_snippet", snippet)
+    hits = service.search("plan", mode="keyword", limit=2).hits
+    assert sorted(seen) == sorted(
+        hit.uri.removeprefix("qmd://mirror/docs/").removesuffix(".md")
+        for hit in hits
+        if hit.collection == "mirror"
+    )
+
+
+def test_ascii_text_snippet_bypasses_converter(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    service, _ = _service_with_docs(tmp_path, {"plan.txt": "first  \r\n\r\n\r\nmigration starts"})
+
+    def fail_read(*args: object, **kwargs: object) -> None:
+        pytest.fail("ASCII snippet should not invoke conversion")
+
+    monkeypatch.setattr(service.reader, "read", fail_read)
+    hit = service.search("migration", mode="keyword", collection="mirror").hits[0]
+    assert "migration starts" in hit.snippet
 
 
 def test_snippet_of_a_changed_original_is_withheld(tmp_path: Path) -> None:
@@ -104,6 +180,10 @@ def test_search_without_collection_fuses_documents_with_notes_and_skills(tmp_pat
     folder = tmp_path / "docs"
     folder.mkdir()
     (folder / "plan.txt").write_text("Plan voor de migratie.", encoding="utf-8")
+    (service.layout.notes / "plan.md").write_text("# Plan\nProject plan", encoding="utf-8")
+    skill_dir = service.layout.skills / "writing"
+    skill_dir.mkdir()
+    (skill_dir / "SKILL.md").write_text("# Writing\nProject plan", encoding="utf-8")
     service.add_source(str(folder))
 
     results = service.search("plan", mode="keyword")
@@ -114,7 +194,7 @@ def test_search_without_collection_fuses_documents_with_notes_and_skills(tmp_pat
         "qmd://notes/plan.md",
         "qmd://skills/writing/SKILL.md",
     }
-    assert search.bodies[0]["collections"] == ["notes", "skills"]
+    assert search.bodies == []
 
 
 # --- check: broken links -----------------------------------------------------
